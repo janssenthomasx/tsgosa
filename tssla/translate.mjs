@@ -500,7 +500,6 @@ export function resolveTypeNode(tn, fc, tps) {
   catch (e) {
     if (e && e.code === 'UNSUPPORTED_RECURSIVE_TYPE' && tn.type === 'TSTypeReference' && tn.typeName && tn.typeName.type === 'Identifier') {
       const __nm = tn.typeName.name;
-      const __args = (tn.typeArguments && tn.typeArguments.params) || (tn.typeParameters && tn.typeParameters.params) || [];
       let __desc = null;
       const __ad = fc.aliases && fc.aliases.get(__nm);
       const __id = fc.ifaces && fc.ifaces.get(__nm);
@@ -515,9 +514,25 @@ export function resolveTypeNode(tn, fc, tps) {
           else if (__i2) __desc = { d: __i2, alias: false };
         }
       }
-      if (__desc && __desc.d.typeParams && __desc.d.typeParams.length) {
-        throw unsupported('RECURSIVE_TYPE', 'recursive generic ' + (__desc.alias ? 'type alias' : 'interface') + ' ' + __nm + '<' + __args.map(a => typeNodeKey(a)).join(',') + '>');
-      }
+      // (recgen) The bridge cannot name a recursive generic alias/interface
+      // (its TypeJson symbol is the tsrs-internal name, so the mapper throws
+      // UNSUPPORTED_RECURSIVE_TYPE), but the hand-rolled resolver can:
+      // resolve it via instantiateNamed's placeholder instead of re-throwing
+      // the loud rejection. If the hand-rolled path cannot represent it
+      // (non-object body) it still throws RECURSIVE_TYPE, and that
+      // propagates. Any other bridge error propagates unchanged.
+      if (__desc) return resolveTypeRef(tn, fc, tps);
+    }
+    // (recgen) A type literal whose bridge query throws
+    // UNSUPPORTED_RECURSIVE_TYPE is the body of a recursive alias/interface
+    // being resolved by instantiateNamed (the substituted body keeps the
+    // original spans, so the bridge types it as the recursive alias and the
+    // mapper truncates it). Resolve it structurally instead:
+    // objFromTypeLiteral resolves each member, and a member naming the same
+    // alias hits instantiateNamed's placeholder. Any other bridge error
+    // propagates unchanged.
+    if (e && e.code === 'UNSUPPORTED_RECURSIVE_TYPE' && tn.type === 'TSTypeLiteral') {
+      return objFromTypeLiteral(tn, fc, tps);
     }
     throw e;
   }
@@ -773,43 +788,94 @@ function instantiateNamed(d, args, fc, tps) {
   // d: {typeParams:[names], body: tsTypeNode, fc}
   if (!d.typeParams || !d.typeParams.length || !args.length) {
     if (d.resolved) return d.resolved;
-    if (d._resolving) return ANY;
+    // (recgen) Recursive occurrence of a non-generic alias/interface: return
+    // the shared in-progress placeholder objT (same tie-the-knot pattern as
+    // the interface `resolved` getter in collectFileDecls). The outer call
+    // fills its fields before returning, so every reference sees one finite
+    // (cyclic) shape. typeKey/substType are cycle-safe, so a cyclic objT
+    // terminates everywhere a finite one does. (The old `return ANY` here
+    // silently mistranslated: a field typed any read back as 0 / trapped.)
+    if (d._resolving) {
+      if (!d._placeholder) d._placeholder = objT([]);
+      return d._placeholder;
+    }
     d._resolving = true;
     try {
       const r = resolveTypeNode(d.body, d.fc || fc, new Set(d.typeParams || []));
+      const ph = d._placeholder;
+      if (ph) {
+        // A placeholder was created: the body (transitively) references this
+        // alias. Only an object body can be tied into the placeholder; any
+        // other body shape keeps the loud rejection.
+        if (r.k === 'obj') {
+          ph.fields = r.fields; ph.lits = r.lits;
+          if (!d.typeParams || !d.typeParams.length) d.resolved = ph;
+          return ph;
+        }
+        d._placeholder = null;
+        throw unsupported('RECURSIVE_TYPE', 'recursive ' + (d.isIface ? 'interface' : 'type alias') + ' ' + (d.name || '?') + ' (non-object body)');
+      }
       if (!d.typeParams || !d.typeParams.length) d.resolved = r;
       return r;
+    } catch (e) {
+      d._placeholder = null;
+      throw e;
     } finally { d._resolving = false; }
   }
-  // Generic-with-args path: guard against recursive alias instantiation
-  // (e.g. type Node<T> = { value: T; next?: Node<T> }). Without this, the
-  // substituted body re-resolves the same alias with the same args forever
-  // (RangeError: Maximum call stack size exceeded). Mirrors the non-generic
-  // path's _resolving guard, keyed by the structural arg key so distinct
-  // instantiations of the same alias are not conflated. The recursive
-  // occurrence is LOUDLY REJECTED (UNSUPPORTED_RECURSIVE_TYPE): expanding a
-  // recursive alias fully never terminates, and returning ANY for it produced
-  // a broken .sa (dead register + wrong opt tag) — a silent wrong translation.
-  // The translator does not (yet) support recursive generic aliases/interfaces;
-  // saying so loudly is the correct behaviour until it does.
+  // Generic-with-args path: recursive alias instantiation (e.g. type
+  // Node<T> = { value: T; next?: Node<T> }). Without a guard, the substituted
+  // body re-resolves the same alias with the same args forever (RangeError:
+  // Maximum call stack size exceeded). The guard is keyed by the structural
+  // arg key so distinct instantiations of the same alias are not conflated.
+  // (recgen) The recursive occurrence now returns a shared placeholder objT
+  // (tie-the-knot, same pattern as the interface `resolved` getter): the
+  // outer call fills the placeholder's fields with the resolved body's
+  // fields and returns the placeholder itself, so every reference to this
+  // (alias, args) sees one finite (cyclic) shape. Returning ANY for the
+  // recursive occurrence produced a broken .sa (dead register + wrong opt
+  // tag) — a silent wrong translation — so ANY is never used here. Only an
+  // object body can be tied in; any other body shape keeps the loud
+  // RECURSIVE_TYPE rejection (below). A completed instantiation is cached in
+  // _instCache so repeated resolutions return the SAME objT (typeKey/coerce
+  // agreement); non-recursive instantiations are not cached (as before).
   const argKey = args.map(a => typeNodeKey(a)).join(',');
   d._resolvingArgs = d._resolvingArgs || new Set();
-  if (d._resolvingArgs.has(argKey)) throw unsupported('RECURSIVE_TYPE', 'recursive generic ' + (d.isIface ? 'interface' : 'type alias') + ' ' + (d.name || '?') + '<' + argKey + '>');
+  d._instCache = d._instCache || new Map();
+  if (d._instCache.has(argKey)) return d._instCache.get(argKey);
+  if (d._resolvingArgs.has(argKey)) {
+    const ph = objT([]);
+    d._instCache.set(argKey, ph);
+    return ph;
+  }
   d._resolvingArgs.add(argKey);
+  let __r;
   try {
     const amap = {};
     d.typeParams.forEach((tp, i) => { if (args[i]) amap[tp] = args[i]; });
     if (Object.keys(amap).length) {
       const bodyNode = d.isIface ? { type: 'TSTypeLiteral', members: d.members || [] } : d.body;
-      return resolveTypeNode(substTypeNode(bodyNode, amap), d.fc || fc, new Set());
+      __r = resolveTypeNode(substTypeNode(bodyNode, amap), d.fc || fc, new Set());
+    } else {
+      const map = {};
+      d.typeParams.forEach((tp, i) => { if (args[i]) map[tp] = resolveTypeNode(args[i], fc, tps); });
+      const r = resolveTypeNode(d.body, d.fc || fc, new Set(d.typeParams));
+      __r = substType(r, map);
     }
-    const map = {};
-    d.typeParams.forEach((tp, i) => { if (args[i]) map[tp] = resolveTypeNode(args[i], fc, tps); });
-    const r = resolveTypeNode(d.body, d.fc || fc, new Set(d.typeParams));
-    return substType(r, map);
+  } catch (e) {
+    // Resolution failed: drop any placeholder created for this (alias, args)
+    // so a later retry re-resolves instead of seeing an empty objT.
+    d._instCache.delete(argKey);
+    throw e;
   } finally {
     d._resolvingArgs.delete(argKey);
   }
+  const __ph = d._instCache.get(argKey);
+  if (__ph) {
+    if (__r.k === 'obj') { __ph.fields = __r.fields; __ph.lits = __r.lits; return __ph; }
+    d._instCache.delete(argKey);
+    throw unsupported('RECURSIVE_TYPE', 'recursive generic ' + (d.isIface ? 'interface' : 'type alias') + ' ' + (d.name || '?') + '<' + argKey + '> (non-object body)');
+  }
+  return __r;
 }
 
 // ---------------- declaration collection ----------------
@@ -9592,6 +9658,18 @@ export class Ctx {
     if (target && target.k === 'lit') target = target.base;
     if (val && val.ty && val.ty.k === 'lit') val = { reg: val.reg, ty: val.ty.base, present: val.present };
     if (!val || val.ty.k === 'void') return val;
+    // (recgen) Substitute the current instantiation's typeEnv into both sides
+    // before any comparison or saTy use. In a generic-method instantiation
+    // (e.g. Q<number>.push) a field typed tpT must read as its instantiated
+    // type (num): saTy(tpT) is 'ptr', so an f64 value stored through a tpT
+    // field type mis-stores it and the build fails. Pre-existing: the same
+    // TRAP hits a non-recursive generic alias (e.g. Box<T>), so this is not
+    // specific to recursive aliases. substType is cycle-safe, so this is fine
+    // for the recursive-alias placeholder. No-op when typeEnv is empty.
+    if (this.typeEnv && Object.keys(this.typeEnv).length) {
+      target = substType(target, this.typeEnv);
+      val = { ...val, ty: substType(val.ty, this.typeEnv) };
+    }
     const t = target;
     if (t.k === 'tp' || val.ty.k === 'tp') return { reg: val.reg, ty: t, present: val.present };
     if ((val.ty.k === 'undef' || val.ty.k === 'null') && t.k !== 'opt' && t.k !== 'any' && t.k !== 'union') {
@@ -10060,7 +10138,18 @@ export function typeOfExpr(c, e) {
     }
     return false;
   })();
-  const __bt = (e.type === 'ArrayExpression' || (e.type === 'CallExpression' && e.callee && e.callee.type === 'Identifier' && findFunction(c.fc, e.callee.name)) || __isRtVarRoot) ? null : bridgeQueryType(c, e);
+  // (recgen) The bridge cannot type an expression whose type is (or
+  // contains) a recursive generic alias/interface: the mapper throws
+  // UNSUPPORTED_RECURSIVE_TYPE for the CYCLE-truncated TypeJson. Fall through
+  // to the hand-rolled cases below, which resolve from the translator's own
+  // declaration tables (instantiateNamed's placeholder). Any other bridge
+  // error propagates unchanged.
+  let __bt = null;
+  try {
+    __bt = (e.type === 'ArrayExpression' || (e.type === 'CallExpression' && e.callee && e.callee.type === 'Identifier' && findFunction(c.fc, e.callee.name)) || __isRtVarRoot) ? null : bridgeQueryType(c, e);
+  } catch (__be) {
+    if (!(__be && __be.code === 'UNSUPPORTED_RECURSIVE_TYPE')) throw __be;
+  }
   if (__bt) return BRIDGE_WIDEN_EXPR.has(e.type) ? bridgeWidenLit(__bt) : __bt;
   // (P2-6) The hand-rolled inference cases are deleted: a spanned node is
   // bridge-queried above and never reaches this switch. Only the guard
@@ -10151,10 +10240,19 @@ export function typeOfMember(c, e) {
   let __n = e;
   while (__n && __n.type === 'MemberExpression') __n = __n.object;
   const __isRtVarRoot = !!(__n && __n.type === 'Identifier' && rtVarOf(c.fc, __n.name));
-  const __bt = __isRtVarRoot ? null : bridgeQueryType(c, e);
+  // (recgen) Same bridge fallback as typeOfExpr: a member read whose type
+  // is (or contains) a recursive generic alias/interface throws
+  // UNSUPPORTED_RECURSIVE_TYPE in the mapper; fall through to the hand-rolled
+  // field lookup below. Any other bridge error propagates unchanged.
+  let __bt = null;
+  try {
+    __bt = __isRtVarRoot ? null : bridgeQueryType(c, e);
+  } catch (__be) {
+    if (!(__be && __be.code === 'UNSUPPORTED_RECURSIVE_TYPE')) throw __be;
+  }
   if (__bt) return __bt;
   const mn = memberName(e);
-  const ot = typeOfExpr(c, e.object);
+  let ot = typeOfExpr(c, e.object);
   if (e.object.type === 'Identifier') {
     const en = findEnum(c.fc, e.object.name);
     if (en) return NUM;
@@ -10168,6 +10266,9 @@ export function typeOfMember(c, e) {
       if (sm) return fnTypeOfNode(sm.node.value, c);
     }
   }
+  // (recgen) Unwrap optional: a member read on opt<T> looks the member up
+  // on T (the field's own optionality is reported by the obj/cls case below).
+  if (ot.k === 'opt') ot = ot.inner;
   switch (ot.k) {
     case 'arr': return mn === 'length' ? NUM : ot.elem;
     case 'tup': {
@@ -10189,7 +10290,6 @@ export function typeOfMember(c, e) {
       }
       return ANY;
     }
-    case 'opt': { const inner = typeOfMember(c, { ...e, object: { type: 'Identifier', name: '__x' } }); return inner; }
     default: return ANY;
   }
 }
@@ -11846,25 +11946,32 @@ export function memberReadOf(c, e, base) {
       }
       if (fi < 0) throw unsupported('OBJ_FIELD', 'no field ' + mn + ' on object shape');
       const f = bt.fields[fi];
+      // (recgen) Substitute the current instantiation's typeEnv into the
+      // field type: a member read on an objT whose field is a type parameter
+      // (e.g. cur.value where cur: Node<T>, method instantiated for
+      // List<number>) must read as the instantiated type (num), not tpT
+      // (saTy(tpT) is 'ptr', and a binary op on tpT rejects as num/tp).
+      // The cls case already does this via substFieldTy; the obj case did not.
+      const fty = (c.typeEnv && Object.keys(c.typeEnv).length) ? substType(f.ty, c.typeEnv) : f.ty;
       const off = fieldOffset(bt.fields, fi);
       if (f.kind === 'get') {
         const fv = c.fresh('r');
         c.ins(fv + ' = load ' + base.reg + '+' + off + ' as ptr');
-        const res = callClosureValue(c, { reg: fv, ty: f.ty }, base.reg, []);
+        const res = callClosureValue(c, { reg: fv, ty: fty }, base.reg, []);
         c.ins('!' + fv);
         c.dropV(base);
         return res;
       }
       const v = c.fresh('r');
-      c.ins(v + ' = load ' + base.reg + '+' + off + ' as ' + saTy(f.ty));
+      c.ins(v + ' = load ' + base.reg + '+' + off + ' as ' + saTy(fty));
       if (fieldIsOpt(f)) {
         const p = c.fresh('r');
         c.ins(p + ' = load ' + base.reg + '+' + (off + 8) + ' as i64');
         c.dropV(base);
-        return { reg: v, ty: optT(f.ty), present: p };
+        return { reg: v, ty: optT(fty), present: p };
       }
       c.dropV(base);
-      return { reg: v, ty: f.ty };
+      return { reg: v, ty: fty };
     }
     case 'cls': {
       const ci = findClass(c.fc, bt.name);
@@ -13982,7 +14089,7 @@ export function writeElemAt(c, baseReg, bt, iReg, val) {
   const iF = c.fresh('r'); c.ins(iF + ' = sitofp ' + iReg + ' as f64'); c.ins('!' + iReg);
   arrIndexWrite(c, { reg: baseReg, ty: bt }, bt, { reg: iF, ty: NUM }, val);
 }
-export function sameTy(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+export function sameTy(a, b) { return typeKey(a) === typeKey(b); } // (recgen) typeKey is cycle-safe; JSON.stringify throws on a cyclic ty
 export function tyToTypeNode(ty) {
   switch (ty.k) {
     case 'num': return { type: 'TSNumberKeyword' };

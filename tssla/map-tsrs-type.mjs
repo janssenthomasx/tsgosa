@@ -284,6 +284,12 @@ function mapUnion(tj, ctx) {
     // constituents are the false/true BooleanLiterals — so the flags alone
     // determine it. Any other empty union is genuinely unrecoverable.
     if ((tj.flags || []).includes('Boolean')) return BOOL;
+    // (recgen) A CYCLE-truncated union is a recursive-type reference whose
+    // constituents were cut off (e.g. the `next` member of a recursive alias,
+    // read through `this.head` in a linked-list walk): report it as a
+    // recursive-type truncation, not a generic unmappable type, so the
+    // translator's recursive-alias fallback fires.
+    if (tj.error === 'CYCLE') throw new UnsupportedRecursiveType('recursive type reference truncated (CYCLE)');
     throw unmapped('union without constituents (truncated?)');
   }
   let opts = [];
@@ -311,7 +317,12 @@ function mapUnion(tj, ctx) {
 // Intersection rules, verbatim from frozen resolveTypeNode:318-322.
 function mapIntersection(tj, ctx) {
   const tas = tj.typeArgs || [];
-  if (!tas.length) throw unmapped('intersection without constituents (truncated?)');
+  if (!tas.length) {
+    // (recgen) Same CYCLE rule as mapUnion: a CYCLE-truncated intersection is
+    // a recursive-type truncation.
+    if (tj.error === 'CYCLE') throw new UnsupportedRecursiveType('recursive type reference truncated (CYCLE)');
+    throw unmapped('intersection without constituents (truncated?)');
+  }
   const parts = tas.map(c => mapTsrsType(c, ctx));
   const objs = parts.filter(p => p.k === 'obj');
   if (objs.length === parts.length) return mergeObjTypes(objs);
