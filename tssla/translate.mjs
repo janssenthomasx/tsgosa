@@ -1041,6 +1041,42 @@ function evalConstNum(e, members) {
   if (e.type === 'Identifier') { const m = members.find(x => x.name === e.name); if (m) return m.value; }
   throw unsupported('ENUM_VALUE', 'enum const expr');
 }
+// (hashmap) Widened type of a literal class-field initializer, or null when
+// the initializer is not a plain literal (callers fall back to ANY). A field
+// with no annotation but a literal initializer takes the WIDENED type of the
+// literal -- the frozen literal-widening convention (a Literal expression
+// never types as litT; genExpr's Literal case returns NUM/STR/BOOL/NULLT).
+// Without this, `private readonly loadFactor = 0.75` records ANY, so
+// `this.loadFactor` types as any and genBinary's 6-7 check rejects any use
+// of it in a binary op (HashMap.set's `loadFactor > this.loadFactor`).
+// Locals and module-level vars already infer from initializers (genVarDecl
+// via typeOfExpr; collectRtVars via typeOfExpr); fields were the only
+// declaration that did not. Structural only -- no bridge query, no typeOfExpr
+// (registration runs before collection completes, and the initializer node
+// belongs to the defining file, so a use-site query would span the wrong
+// file for imported classes). Array/object/call/new/member initializers stay
+// ANY (current behavior).
+function inferLiteralInitTy(v) {
+  if (!v) return null;
+  if (v.type === 'Literal') {
+    if (typeof v.value === 'number') return NUM;
+    if (typeof v.value === 'string') return STR;
+    if (typeof v.value === 'boolean') return BOOL;
+    if (v.value === null) return NULLT;
+    return null; // bigint / regex / other literal kinds: leave ANY
+  }
+  if (v.type === 'UnaryExpression' && (v.operator === '-' || v.operator === '+')) {
+    const a = inferLiteralInitTy(v.argument);
+    return a && a.k === 'num' ? NUM : null;
+  }
+  if (v.type === 'UnaryExpression' && v.operator === '!') {
+    const a = inferLiteralInitTy(v.argument);
+    return a && a.k === 'bool' ? BOOL : null;
+  }
+  if (v.type === 'TemplateLiteral' && (!v.expressions || v.expressions.length === 0)) return STR;
+  if (v.type === 'Identifier' && v.name === 'undefined') return UNDEF;
+  return null;
+}
 function registerClass(fc, name, node) {
   const ci = {
     name, fc, node,
@@ -1053,12 +1089,13 @@ function registerClass(fc, name, node) {
     if (m.type === 'PropertyDefinition') {
       const key = m.key.type === 'PrivateIdentifier' ? '#' + m.key.name : (m.key.name || m.key.value);
       const tps = new Set(ci.typeParams);
-      let fty = m.typeAnnotation ? resolveTypeNode(m.typeAnnotation.typeAnnotation, fc, tps) : ANY;
+      let fty = m.typeAnnotation ? resolveTypeNode(m.typeAnnotation.typeAnnotation, fc, tps) : (inferLiteralInitTy(m.value) || ANY);
       let fopt = !!m.optional;
       if (fty.k === 'opt') { fty = fty.inner; fopt = true; }
       const f = {
         name: key, ty: fty, opt: fopt,
         init: m.value || null, declare: !!m.declare, paramProp: false,
+        ann: m.typeAnnotation ? m.typeAnnotation.typeAnnotation : null,
       };
       if (m.static) ci.statics.fields.push(f); else ci.ownFields.push(f);
     } else if (m.type === 'MethodDefinition' || m.type === 'TSDeclareMethod' || m.type === 'TSAbstractMethodDefinition') {
@@ -1083,12 +1120,45 @@ function registerClass(fc, name, node) {
         ci.ownFields.push({
           name: inner.name, ty: inner.typeAnnotation ? resolveTypeNode(inner.typeAnnotation.typeAnnotation, fc, new Set(ci.typeParams)) : ANY,
           init: null, paramProp: true, paramName: inner.name,
+          ann: inner.typeAnnotation ? inner.typeAnnotation.typeAnnotation : null,
         });
       }
     }
   }
   fc.classes.set(name, ci);
   G.classes.set(name, ci);
+}
+// (hashmap) Re-resolve annotated class field types once, after all files
+// are collected (every class registered). A field whose annotation names a
+// class declared LATER in the same file resolves to ANY at registration time
+// (mapper M7: isClass is false while the class is unregistered) and
+// registerClass caches that temporary ANY in f.ty forever -- while every
+// later bridge query returns the nominal clsT once the class registers. The
+// stale ANY then trips F1 whenever a member read feeds a typed context
+// (HashMap's `private buckets!: MapEntry<K,V>[][]`, MapEntry declared after
+// HashMap, reads as arr<arr<any>>). Method signatures are already fresh
+// (ensureMethod resolves via fnTypeOfNode at codegen); top-level function
+// sigs deliberately keep the registration-time ANY per M1/M8 and are not
+// touched here. Fields without annotations keep their registration-time type
+// (E1 literal inference / ANY). A field whose re-resolve throws keeps its
+// old type. Static fields' rtVars (registered from f.ty by collectRtVars)
+// are refreshed to match.
+export function reResolveClassFieldTypes() {
+  for (const ci of G.classes.values()) {
+    for (const f of [...ci.ownFields, ...ci.statics.fields]) {
+      if (!f.ann) continue;
+      try {
+        let nt = resolveTypeNode(f.ann, ci.fc, new Set(ci.typeParams));
+        if (nt.k === 'opt') { nt = nt.inner; f.opt = true; }
+        f.ty = nt;
+      } catch (e) { /* keep registration-time type */ }
+    }
+    for (const f of ci.statics.fields) {
+      if (!f.ann) continue;
+      const rv = G.rtVars.get('static:' + ci.name + ':' + f.name);
+      if (rv) rv.ty = fieldIsOpt(f) ? optT(f.ty) : f.ty;
+    }
+  }
 }
 // full field list (base first) + vtable layout for a class
 export function classLayout(ci) {
@@ -9743,7 +9813,13 @@ export class Ctx {
     // Reject. If a member IS any, fall through to the union branch below,
     // which boxes it correctly (U02 / ternary with an any member).
     if (val.ty.k === 'any' && t.k === 'union' && !t.opts.some(o => o.k === 'any')) throw unsupported('ANY_ESCAPE', 'any value into union type without an any member (6-7)');
-    if (val.ty.k === 'any' && t.k !== 'any' && t.k !== 'union') {
+    if (val.ty.k === 'any' && t.k !== 'any' && t.k !== 'union' && t.k !== 'opt') {
+      // (hashmap E13) opt targets are excluded: an opt target must go
+      // through the opt branch below (which coerces the inner value and
+      // wraps it). Without this, unknown -> opt<unknown> loaded the
+      // payload (+8) as saTy(opt)='ptr' and returned it as the opt's
+      // value -- for a number payload that is the f64 bit pattern as a
+      // pointer, and the caller's unbox dereferences it (m_hm3 SIGSEGV).
       // unbox: payload at +8 (only valid via explicit `as` gate or internal flow)
       if (t.k === 'obj' || t.k === 'arr') {
         // tag guard: a miscast value yields a zero/empty value instead of a wild pointer (016)
@@ -9778,7 +9854,16 @@ export class Ctx {
         const z = this.fresh('r'); this.ins(z + ' = 0');
         return { reg: z, ty: t, present: this.constI64(0) };
       }
-      const inner = this.coerce(val, t.inner);
+      // (hashmap E12) Coerce the INNER value, not the opt value: passing
+      // the opt value to coerce(val, t.inner) strips the opt and returns
+      // the raw register with the inner type WITHOUT converting it -- so
+      // opt<unknown> -> opt<number> re-labelled the tagged-pair pointer as
+      // an f64 (LLVM PtrToInt-to-double, m_hm3). Strip the opt first (and
+      // drop the present flag, as the opt->non-opt branch does -- present
+      // stays assumed), then coerce the inner value to the target inner.
+      const innerVal = val.ty.k === 'opt' ? { reg: val.reg, ty: val.ty.inner } : val;
+      if (val.present) this.ins('!' + val.present);
+      const inner = this.coerce(innerVal, t.inner);
       return { reg: inner.reg, ty: t, present: inner.present || this.constI64(1) };
     }
     if (val.ty.k === 'opt' && t.k !== 'opt') {
@@ -10521,6 +10606,18 @@ export function ensureDeclFunction(fd, typeEnv) {
 }
 export function ensureMethod(ci, md, typeEnv) {
   const key = md.name + ':' + md.kind;
+  // (hashmap E10) A method generated for an instantiation whose type params
+  // are still unbound (e.g. `new HashMap()` -- the vtable build passes the
+  // instance tenv, which is empty) must still pick ONE coherent
+  // representation for them. Default each still-missing param to tsrs
+  // `unknown` (mapper M5: {k:'any', unknown:true}) -- the tagged-pair
+  // representation -- BEFORE the saName suffix is computed, so the vtable
+  // build and callVt land on the SAME method (ensureJob dedupes by saName).
+  // Without this the vtable build generates the method generically (params
+  // stay tp) and hash()'s `String(key)` rejects as TOSTRING of tp (m_hm3).
+  // Concrete bindings always win; a class with no type params gains nothing.
+  typeEnv = { ...(typeEnv || {}) };
+  for (const __tp of (ci.typeParams || [])) if (typeEnv[__tp] === undefined) typeEnv[__tp] = { k: 'any', unknown: true };
   let saName = methodSaName(ci.name, key);
   if (typeEnv && Object.keys(typeEnv).length) saName += '__' + G.instKey(Object.values(typeEnv).map(x => typeKey(x)).join(','));
   const ft = fnTypeOfNode(md.node.value, { fc: ci.fc, lookup: () => null, captures: new Map(), tps: ci.typeParams || [] });
@@ -11030,7 +11127,14 @@ export function taggedEq(c, l, r) {
     const isLast = i === opts.length - 1;
     const eq = c.fresh('r'); c.ins(eq + ' = eq ' + curTag + ', ' + i);
     const Lcase = c.newLabel('TEC'), Lnext = c.newLabel('TEN');
-    c.fn.br(eq, Lcase, isLast ? Lend2 : Lnext);
+    // (hashmap E11) for the last option the false successor is the join
+    // Lend2, and the case block also jumps there: Fn.br drops the condition
+    // in BOTH successors, so the case path would drop it twice (UseAfterMove,
+    // trap 1009). Route the false branch through a trampoline that jumps to
+    // the join, so the join never carries this condition's drop.
+    let Lfall = null;
+    if (isLast) { Lfall = c.newLabel('TEF'); c.fn.br(eq, Lcase, Lfall); }
+    else c.fn.br(eq, Lcase, Lnext);
     c.fn.block(Lcase);
     let cmp = null;
     const ok = o.k === 'lit' ? o.base.k : o.k;
@@ -11054,7 +11158,8 @@ export function taggedEq(c, l, r) {
     c.ins('store ' + resSlot + '+0, ' + cv + ' as i64');
     c.ins('!' + cv);
     c.fn.jmp(Lend2);
-    if (!isLast) { c.fn.block(Lnext); }
+    if (isLast) { c.fn.block(Lfall); c.fn.jmp(Lend2); }
+    else { c.fn.block(Lnext); }
   });
   c.fn.block(Lend2);
   c.ins('!' + tag); c.ins('!' + lp); c.ins('!' + rp);
@@ -11119,7 +11224,14 @@ export function genBinary(c, e) {
   // ANY_ESCAPE check below, so a bare equality on any leaked through and
   // broke closure codegen (trap 1007, e.g. linear_search). Per 6-7, reject
   // here, before any early return.
-  if (l.ty.k === 'any' || r.ty.k === 'any') throw unsupported('ANY_ESCAPE', 'binary ' + op + ' on any/unknown (6-7)');
+  // (hashmap) Except `===`/`!==` between two uninstantiated type parameters
+  // (both sides tsrs `unknown`, {k:'any', unknown:true}): both sides are the
+  // same static type and both are tagged-pair values at runtime, and
+  // strictEq's taggedEq implements JS `===` on them (tag compare, then
+  // payload compare typed by the tag). Plain-`any` operands still reject
+  // (trap 1007), as does every other operator.
+  const __bothUnknown = l.ty.k === 'any' && l.ty.unknown && r.ty.k === 'any' && r.ty.unknown;
+  if ((l.ty.k === 'any' || r.ty.k === 'any') && !((op === '===' || op === '!==') && __bothUnknown)) throw unsupported('ANY_ESCAPE', 'binary ' + op + ' on any/unknown (6-7)');
   if (op === '===' || op === '!==') {
     if (l.ty.k === 'opt' || r.ty.k === 'opt') return optEq(c, l, r, op === '!==');
     const res = strictEq(c, l, r, op === '!==');
@@ -11601,6 +11713,76 @@ export function resolveTarget(c, node) {
   }
   throw unsupported('ASSIGN_TARGET', node.type);
 }
+// (hashmap E9) Is this a pure, re-emittable lvalue? Only such member
+// expressions can serve as an alias origin for a local (see genVarDecl):
+// re-emitting them at a later push site must not repeat a side effect.
+function isPureLvalue(node) {
+  if (!node) return false;
+  if (node.type === 'Identifier' || node.type === 'ThisExpression' || node.type === 'Literal') return true;
+  if (node.type === 'MemberExpression') {
+    if (!isPureLvalue(node.object)) return false;
+    if (node.computed) return node.property.type === 'Identifier' || node.property.type === 'Literal';
+    return node.property.type === 'Identifier';
+  }
+  return false;
+}
+// (hashmap E9) Resolve the target of a push/unshift/splice call. Like
+// resolveTarget, except a local that aliases an array element/field (its
+// aliasOrigin, recorded in genVarDecl / genAssign) gets a composite target
+// whose write -- taken only on the grow path -- writes the grown array
+// back to the origin as well as to the local. Without it, `__ts_arr_grow`
+// returns a new pointer, the local alone is updated, and the origin keeps
+// the old (still-empty) array: later reads through the origin miss.
+// The write-back is guarded by pointer equality against the local's
+// pre-write value, so a detached alias (the element was reassigned after
+// the local was initialized) is never clobbered. Plain assignment uses
+// resolveTarget and never writes back.
+export function resolvePushTarget(c, node) {
+  if (node.type === 'Identifier') {
+    const v = c.lookup(node.name);
+    if (v && v.aliasOrigin && v.ty && v.ty.k === 'arr' && c.fnKind !== 'closure') {
+      return {
+        ty: v.ty,
+        read: () => c.loadVar(v),
+        write: (val) => {
+          const dup = c.fresh('r');
+          const z = c.fresh('r');
+          c.ins(z + ' = 0');
+          c.ins(dup + ' = ptr_add ' + val.reg + ', ' + z);
+          c.ins('!' + z);
+          const old = c.loadVar(v);
+          const origin = resolveTarget(c, v.aliasOrigin);
+          const cur = origin.read();
+          const curI = c.fresh('r');
+          c.ins(curI + ' = bitcast ' + cur.reg + ' as i64');
+          c.ins('!' + cur.reg);
+          const oldI = c.fresh('r');
+          c.ins(oldI + ' = bitcast ' + old.reg + ' as i64');
+          c.ins('!' + old.reg);
+          const eq = c.fresh('r');
+          c.ins(eq + ' = eq ' + curI + ', ' + oldI);
+          c.ins('!' + curI);
+          c.ins('!' + oldI);
+          const Lyes = c.newLabel('AWB'), Lno = c.newLabel('AWN'), Lend = c.newLabel('AWE');
+          c.fn.br(eq, Lyes, Lno);
+          c.fn.block(Lyes);
+          origin.write({ reg: dup, ty: val.ty });
+          c.fn.jmp(Lend);
+          c.fn.block(Lno);
+          c.ins('!' + dup);
+          c.fn.jmp(Lend);
+          c.fn.block(Lend);
+          // (hashmap E9b) no `!eq` here: Fn.br already drops the condition
+          // at the start of both successors, so dropping it again in the
+          // join would be a UseAfterMove (trap 1009, v6c m_hm build).
+          if (origin.baseReg) c.ins('!' + origin.baseReg);
+          c.storeVar(v, val);
+        },
+      };
+    }
+  }
+  return resolveTarget(c, node);
+}
 export function memberTarget(c, node, base) {
   // base: owned value of the object expression (kept alive by target closures)
   const mn = memberName(node);
@@ -11796,11 +11978,29 @@ export function genAssign(c, e) {
   const t = resolveTarget(c, e.left);
   if (e.operator === '=') {
     let v;
+    // (hashmap) An array literal assigned to a typed array/tuple target is
+    // built with the target type as its hint (same as genVarDecl / genReturn
+    // / evalArgs): without the hint it builds as any[] and the write's
+    // coerce arr->arr trips F1 (array element type changes across any
+    // boundary, 6-7) -- e.g. HashMap.initializeBuckets' `this.buckets = []`.
+    const __at = t.ty && t.ty.k === 'opt' ? t.ty.inner : t.ty;
     if ((e.right.type === 'ArrowFunctionExpression' || e.right.type === 'FunctionExpression') && t.ty && t.ty.k === 'fn') v = genFnValueInternal(c, e.right, t.ty, null);
     else if (e.right.type === 'ObjectExpression' && t.ty && t.ty.k === 'obj') v = genObjectLiteral(c, e.right, t.ty);
+    else if (e.right.type === 'ArrayExpression' && __at && (__at.k === 'arr' || __at.k === 'tup')) v = genArrayLiteral(c, e.right, __at);
     else v = genExpr(c, e.right);
     excRouteIfThrown(c, v);
     t.write(v);
+    // (hashmap E9) keep the alias origin in sync with plain assignment:
+    // assigning an array element/field read (re-)establishes the alias;
+    // any other assignment detaches it. (Plain assignment itself never
+    // writes back to the origin -- it uses the plain target above.)
+    if (e.left.type === 'Identifier') {
+      const __info = c.lookup(e.left.name);
+      if (__info) {
+        if (e.right.type === 'MemberExpression' && v.ty && v.ty.k === 'arr' && c.fnKind !== 'closure' && isPureLvalue(e.right)) __info.aliasOrigin = e.right;
+        else delete __info.aliasOrigin;
+      }
+    }
     const out = t.read();
     if (t.baseReg) c.ins('!' + t.baseReg);
     return out;
@@ -12528,6 +12728,19 @@ export function callClosureValue(c, fv, selfReg, argNodes) {
   return res || { reg: null, ty: VOID };
 }
 export function callVt(c, base, ci, lay, key, argNodes, tenv) {
+  // (hashmap) The base's targs are null for `this` inside a method body, so
+  // a caller-computed classTypeEnv is empty and the callee would be
+  // generated generically (its type params stay tp -- e.g. hash()'s
+  // `String(key)` then rejects as TOSTRING of tp) even though the enclosing
+  // method was generated for a concrete instantiation. Fill any of the
+  // class's own type params missing from the passed tenv from the enclosing
+  // method's c.typeEnv; base targs win where present.
+  const __tenv = { ...(tenv || {}) };
+  for (const __tp of (ci.typeParams || [])) if (__tenv[__tp] === undefined && c.typeEnv && c.typeEnv[__tp] !== undefined) __tenv[__tp] = c.typeEnv[__tp];
+  tenv = __tenv;
+  // (hashmap E10) the unknown default for still-missing params lives in
+  // ensureMethod now (it covers the vtable build too); callVt only does the
+  // E5 fallback above. Concrete bindings always win over the default.
   const slot = lay.vtIndex.get(key);
   const entry = lay.vt[slot];
   const info = ensureMethod(entry.md.owner ? findClass(c.fc, entry.md.owner) || ci : ci, entry.md, tenv);
@@ -14435,12 +14648,15 @@ export function flatPass(c, val) {
 }
 export function arrUnshift(c, e, arrTy) {
   const elemTy = arrTy.elem;
-  const t = resolveTarget(c, e.callee.object);
+  const t = resolvePushTarget(c, e.callee.object);
   const curSlot = c.fresh('s'); c.ins(curSlot + ' = stack_alloc 8');
   const v0 = t.read();
   c.ins('store ' + curSlot + '+0, ' + v0.reg + ' as ptr');
   c.ins('!' + v0.reg);
-  const items = e.arguments.map(a => genExpr(c, a));
+  // (hashmap) Same hint as arrPush (E3): an array-literal unshift argument
+  // is built with the element type as its hint.
+  const __uet = elemTy.k === 'opt' ? elemTy.inner : elemTy;
+  const items = e.arguments.map(a => a.type === 'ArrayExpression' && (__uet.k === 'arr' || __uet.k === 'tup') ? genArrayLiteral(c, a, __uet) : genExpr(c, a));
   const n = items.length;
   if (n > 0) {
     // ensure capacity for len + n (grow loop, write-back via target)
@@ -14511,7 +14727,7 @@ export function arrUnshift(c, e, arrTy) {
 }
 export function arrSplice(c, e, arrTy) {
   const elemTy = arrTy.elem;
-  const t = resolveTarget(c, e.callee.object);
+  const t = resolvePushTarget(c, e.callee.object);
   const curSlot = c.fresh('s'); c.ins(curSlot + ' = stack_alloc 8');
   const v0 = t.read();
   c.ins('store ' + curSlot + '+0, ' + v0.reg + ' as ptr');
@@ -14565,7 +14781,10 @@ export function arrSplice(c, e, arrTy) {
     }
     c.ins('!' + avail);
   }
-  const items = e.arguments.slice(2).map(a => genExpr(c, a));
+  // (hashmap) Same hint as arrPush (E3): an array-literal splice argument
+  // is built with the element type as its hint.
+  const __set = elemTy.k === 'opt' ? elemTy.inner : elemTy;
+  const items = e.arguments.slice(2).map(a => a.type === 'ArrayExpression' && (__set.k === 'arr' || __set.k === 'tup') ? genArrayLiteral(c, a, __set) : genExpr(c, a));
   const nIns = items.length;
   // removed segment (copy out before mutation)
   const dc = c.fresh('r'); c.ins(dc + ' = load ' + dcSlot + '+0 as i64');
@@ -15761,13 +15980,18 @@ export function arrSortInPlace(c, base, cmp) {
   c.ins('!' + i);
 }
 export function arrPush(c, e, arrTy) {
-  const t = resolveTarget(c, e.callee.object);
+  const t = resolvePushTarget(c, e.callee.object);
   const curSlot = c.fresh('s'); c.ins(curSlot + ' = stack_alloc 8');
   const v0 = t.read();
   c.ins('store ' + curSlot + '+0, ' + v0.reg + ' as ptr');
   c.ins('!' + v0.reg);
+  // (hashmap) An array-literal push argument is built with the array's
+  // element type as its hint (same as E2): without it the literal builds as
+  // any[] and the element write's coerce trips F1 -- e.g.
+  // HashMap.initializeBuckets' `this.buckets.push([])`.
+  const __pet = arrTy.elem.k === 'opt' ? arrTy.elem.inner : arrTy.elem;
   for (const a of e.arguments) {
-    const item = genExpr(c, a);
+    const item = a.type === 'ArrayExpression' && (__pet.k === 'arr' || __pet.k === 'tup') ? genArrayLiteral(c, a, __pet) : genExpr(c, a);
     const len = c.fresh('r'); const cur0 = c.fresh('r');
     c.ins(cur0 + ' = load ' + curSlot + '+0 as ptr');
     c.ins(len + ' = load ' + cur0 + '+0 as u64');
@@ -16510,6 +16734,22 @@ export function genNew(c, e) {
       const targs = ((e.typeArguments && e.typeArguments.params) || []).map(a => resolveTypeNode(a, c.fc, new Set()));
       const tenv = {};
       ci.typeParams.forEach((t, i) => { if (targs[i]) tenv[t] = targs[i]; });
+      // (hashmap) No explicit type arguments: infer the ctor's tenv from its
+      // parameter types and the argument types (same as inferTypeArgs for
+      // generic functions). Without this, `new MapEntry(key, value)` builds
+      // the generic ctor (params tp -> ptr) while the call site passes the
+      // concrete values (an f64 for V=number) -- the ctor stores the f64 as
+      // a pointer and the LLVM backend rejects it (IntToPtr from double).
+      // Explicit targs always win; the instance's static type and vtable key
+      // below are unchanged (explicit-targs-based).
+      if (!targs.length && ci.typeParams.length) {
+        const __cty = ctorFnTy(ci, c);
+        (__cty.params || []).forEach((p, i) => {
+          const a = e.arguments[i];
+          if (!a || !p) return;
+          collectTp(p.ty, typeOfExpr(c, a), tenv);
+        });
+      }
       const instKey = ci.name + (targs.length ? '<' + targs.map(x => typeKey(x)).join(',') + '>' : '');
       if (!G.classInsts.has(instKey)) { G.classInsts.set(instKey, { ci, tenv }); rtSlot('vt:' + instKey, 'class vtable'); }
       const lay = classLayout(ci);
@@ -18327,6 +18567,9 @@ export function genVarDecl(c, st) {
       else v = genExpr(c, d.init);
       excRouteIfThrown(c, v);
       c.storeVar(info, v);
+      // (hashmap E9) alias origin: a local initialized from an array
+      // element/field read aliases that storage (see resolvePushTarget).
+      if (d.init && d.init.type === 'MemberExpression' && ty.k === 'arr' && c.fnKind !== 'closure' && isPureLvalue(d.init)) info.aliasOrigin = d.init;
     } else {
       const z = zeroValue(c, ty);
       if (z) c.storeVar(info, z);
@@ -18835,6 +19078,10 @@ export function translate(entryPath) {
   try {
   G.dictEnabled = false; // (objfield) reset before loadFile: resolveTypeNode sets it during collection
   const entryFc = loadFile(path.resolve(entryPath));
+  // (hashmap) Forward class references in field annotations read as ANY at
+  // registration time (mapper M7); re-resolve them now that every class is
+  // registered, before any codegen reads the cached field types.
+  reResolveClassFieldTypes();
   // batch 2: the exception machinery is emitted only when some loaded file
   // can throw — programs without throws keep byte-identical batch-1 output.
   G.excEnabled = false;
