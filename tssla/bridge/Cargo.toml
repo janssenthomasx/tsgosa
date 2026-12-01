@@ -1,0 +1,28 @@
+[package]
+name = "tssla_bridge"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.100"
+description = "NAPI bridge from Node to the tsrs Rust checker (tssla phase 2, P2-2: TypeJson + span fallback + node kind)"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+name = "tssla_bridge"
+
+[dependencies]
+napi = { version = "3", features = ["serde-json"] }
+napi-derive = "3"
+serde_json = "1"
+# tsrs 7.1.0-beta.tsrs6, GitHub release v7.1.0-beta.tsrs6, commit a43e95e.
+# Path deps into the READ-ONLY pin clone; the clone itself is never modified.
+tsrs_ast = { path = "/media/vdb/tssla-phase1exec/work/tsrs-pin/crates/tsrs_ast", version = "7.1.0-beta.tsrs6" }
+tsrs_checker = { path = "/media/vdb/tssla-phase1exec/work/tsrs-pin/crates/tsrs_checker", version = "7.1.0-beta.tsrs6" }
+tsrs_compiler = { path = "/media/vdb/tssla-phase1exec/work/tsrs-pin/crates/tsrs_compiler", version = "7.1.0-beta.tsrs6" }
+tsrs_core = { path = "/media/vdb/tssla-phase1exec/work/tsrs-pin/crates/tsrs_core", version = "7.1.0-beta.tsrs6" }
+tsrs_scanner = { path = "/media/vdb/tssla-phase1exec/work/tsrs-pin/crates/tsrs_scanner", version = "7.1.0-beta.tsrs6" }
+tsrs_tsoptions = { path = "/media/vdb/tssla-phase1exec/work/tsrs-pin/crates/tsrs_tsoptions", version = "7.1.0-beta.tsrs6" }
+tsrs_vfs = { path = "/media/vdb/tssla-phase1exec/work/tsrs-pin/crates/tsrs_vfs", version = "7.1.0-beta.tsrs6" }
+
+[build-dependencies]
+napi-build = "2"
