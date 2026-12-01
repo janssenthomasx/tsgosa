@@ -242,6 +242,18 @@ export const unionT = (opts) => ({ k: 'union', opts });
 export const enumT = (name) => ({ k: 'enum', name });
 export const tpT = (name) => ({ k: 'tp', name });
 export const optT = (inner) => ({ k: 'opt', inner });
+export const dictT = (elem) => ({ k: 'dict', elem }); // string-keyed dictionary: Record<string, elem> (objfield)
+// Any-tag of a dictionary element type, for the any-pair the dict stores.
+// Throws (loud) for element types with no tag (union/opt/dict/date/void):
+// those cannot round-trip through an any-pair (boxAny would return the raw
+// register untagged, and the read unbox would misread it).
+export function dictElemTag(ty) {
+  if (!ty) throw unsupported('DICT_ELEM', 'missing element type');
+  if (ty.k === 'lit') ty = ty.base;
+  const tag = { num: 0, str: 1, bool: 2, null: 3, undef: 4, arr: 5, obj: 6, cls: 6, fn: 7, sym: 8, enum: 0, tup: 5 }[ty.k];
+  if (tag === undefined) throw unsupported('DICT_ELEM', 'dictionary element type ' + ty.k + ' has no any-tag');
+  return tag;
+}
 
 export function typeKey(t, seen) {
   if (!t) return 'void';
@@ -265,6 +277,7 @@ function typeKeyInner(t, seen) {
     case 'union': return 'union<' + t.opts.map(o => typeKey(o, seen)).join('|') + '>';
     case 'enum': return 'enum<' + t.name + '>';
     case 'opt': return 'opt<' + typeKey(t.inner, seen) + '>';
+    case 'dict': return 'dict<' + typeKey(t.elem, seen) + '>';
     case 'tp': return 'tp<' + t.name + '>';
     case 'lit': return 'lit<' + t.base.k + ':' + JSON.stringify(t.value) + '>';
     case 'obj2': return 'obj';
@@ -294,6 +307,7 @@ function substTypeR(t, map, seen) {
     case 'fn': { const r = fnT([], null); seen.set(t, r); r.params = t.params.map(p => ({ ...p, ty: substTypeR(p.ty, map, seen) })); r.ret = substTypeR(t.ret, map, seen); return r; }
     case 'union': { const r = unionT([]); seen.set(t, r); r.opts = t.opts.map(o => substTypeR(o, map, seen)); return r; }
     case 'opt': { const r = optT(null); seen.set(t, r); r.inner = substTypeR(t.inner, map, seen); return r; }
+    case 'dict': { const r = dictT(null); seen.set(t, r); r.elem = substTypeR(t.elem, map, seen); return r; }
     case 'cls': return t.targs ? clsT(t.name, t.targs.map(x => substTypeR(x, map, seen))) : t;
     default: return t;
   }
@@ -330,6 +344,7 @@ export const G = {
   anonN: 0,
   strLits: [],             // [{key, bytes}] materialized in rt
   symDecls: 0,
+  dictEnabled: false, // (objfield) set when a Record<string, V> resolves to a dict
 };
 export function rtSlot(key, comment) {
   if (G.rtIndex.has(key)) return G.rtIndex.get(key);
@@ -469,9 +484,35 @@ export function rejectScan(program, fileCtx) {
 }
 
 // ---------------- type resolution ----------------
+// Value type of a Record<string, V> annotation. A bare/generic reference to
+// a class declared in this file resolves BY NAME: the bridge would M7 it to
+// ANY while the class is still being collected (self-reference, e.g.
+// TrieNode's own children: Record<string, TrieNode>), but the class exists
+// by codegen time, when the field type is used. Other value types go
+// through resolveTypeNode (bridge-first) as normal.
+function resolveDictElem(fc, node, tps) {
+  if (node && node.type === 'TSTypeReference' && node.typeName && node.typeName.type === 'Identifier') {
+    const nm = node.typeName.name;
+    if (fc.classNames && fc.classNames.has(nm)) {
+      const targs = (node.typeArguments && node.typeArguments.params) || (node.typeParameters && node.typeParameters.params) || [];
+      return clsT(nm, targs.length ? targs.map(a => resolveTypeNode(a, fc, tps)) : null);
+    }
+  }
+  return resolveTypeNode(node, fc, tps);
+}
 export function resolveTypeNode(tn, fc, tps) {
   if (!tn) return ANY;
   tps = tps || new Set();
+  // (objfield) Record<string, V>: the bridge's TypeJson drops the index
+  // signature (properties: [], typeArgs: []), so the bridge path below would
+  // map it to objT([]) and lose V — every dynamic access then rejects
+  // OBJ_FIELD. Resolve it hand-rolled from the annotation AST, where the
+  // value type survives. Other Record key types fall through to the bridge
+  // (unchanged behaviour: objT([]), dynamic access still rejects OBJ_FIELD).
+  if (tn.type === 'TSTypeReference' && tn.typeName && tn.typeName.type === 'Identifier' && tn.typeName.name === 'Record') {
+    const __rargs = (tn.typeArguments && tn.typeArguments.params) || (tn.typeParameters && tn.typeParameters.params) || [];
+    if (__rargs.length >= 2 && __rargs[0].type === 'TSStringKeyword') { G.dictEnabled = true; return dictT(resolveDictElem(fc, __rargs[1], tps)); }
+  }
   // (P2-4) bridge path: annotation type nodes are queried like expressions
   // (tsrs types the denoted type). Span-less (synthetic) nodes fall through
   // to the hand-rolled switch below.
@@ -696,7 +737,13 @@ function resolveTypeRef(tn, fc, tps) {
       collect(kt);
       return objT(t.fields.filter(f => name === 'Pick' ? names.has(f.name) : !names.has(f.name)), t.lits);
     }
-    case 'Record': return objT([]);
+    case 'Record': {
+      // (objfield) see resolveTypeNode: a string-keyed Record is a dict;
+      // other keys keep the frozen objT([]).
+      const kt = args[0] ? resolveTypeNode(args[0], fc, tps) : ANY;
+      if (kt.k === 'str') { G.dictEnabled = true; return dictT(args[1] ? resolveDictElem(fc, args[1], tps) : ANY); }
+      return objT([]);
+    }
     case 'Date': return { k: 'date' };
     case 'ReturnType': {
       const q = args[0];
@@ -1149,6 +1196,7 @@ export function saTy(t) {
     case 'date': return 'f64'; // dates are f64 ms everywhere (e.g. @__ts_date_iso(ms: f64))
     case 'lit': return saTy(t.base);
     case 'bool': return 'i64';
+    case 'dict': return 'ptr'; // a dict is a heap header pointer
     case 'void': return 'void';
     default: return 'ptr';
   }
@@ -9677,6 +9725,16 @@ export class Ctx {
       return { reg: this.undefSentinel(t), ty: t };
     }
     if (typeKey(val.ty) === typeKey(t)) return val;
+    // (objfield) Dictionaries: a dict is a heap header (see __ts_dict_new),
+    // not a fixed-layout object. Only dict<->dict with the same element type
+    // is representation-compatible (handled by the typeKey early-return
+    // above); every other coercion would silently relabel the header pointer
+    // (the fallthrough below) or mistag it (boxAny has no dict tag), so
+    // reject loudly. opt<dict> wrapping is allowed (the t.k === 'opt'
+    // branch below coerces the inner value first).
+    if (val.ty.k === 'dict' && t.k !== 'dict' && t.k !== 'opt') throw unsupported('DICT_COERCE', 'dictionary value into ' + t.k + ' type');
+    if (val.ty.k === 'dict' && t.k === 'dict' && typeKey(val.ty.elem) !== typeKey(t.elem)) throw unsupported('DICT_ELEM', 'dictionary element type changes (' + typeKey(val.ty.elem) + ' -> ' + typeKey(t.elem) + ')');
+    if (t.k === 'dict' && val.ty.k === 'obj') return this.coerceObjToDict(val, t);
     if (t.k === 'any' && val.ty.k !== 'any') return { reg: this.boxAny(val), ty: ANY };
     // (pidx-census) any into a union: if no member is any, the value cannot
     // be placed in the {idx, payload} box without a runtime tag dispatch the
@@ -9866,6 +9924,21 @@ export class Ctx {
       this.ins('!' + val.reg);
     }
     return b;
+  }
+  coerceObjToDict(val, t) {
+    // (objfield) Convert an object literal value (objT) into a dictionary of
+    // t.elem. The empty literal {} is the common case (a Record field
+    // initialiser): a fresh empty dict. A non-empty literal would need one
+    // dict_set per field (with a present-branch per opt field); that is NOT
+    // implemented — reject loudly instead of silently truncating the fields
+    // (the frozen obj->obj rebuild drops non-target fields without a word).
+    // The element type must be boxable into an any-pair (dictElemTag).
+    dictElemTag(t.elem);
+    if (val.ty.fields && val.ty.fields.length) throw unsupported('DICT_LITERAL', 'non-empty object literal into dictionary type (' + val.ty.fields.length + ' fields)');
+    const d = this.fresh('r');
+    this.ins(d + ' = call @__ts_dict_new()');
+    this.ins('!' + val.reg);
+    return { reg: d, ty: t };
   }
   constI64(n) { const r = this.fresh('r'); this.ins(r + ' = ' + n); return r; }
   constF64(x) {
@@ -10271,6 +10344,12 @@ export function typeOfMember(c, e) {
       return ANY;
     }
     case 'str': return mn === 'length' ? NUM : STR;
+    // (objfield) A dictionary read returns opt<elem> (present iff the key
+    // exists) — the same type genDictGet produces and memberTarget reports.
+    // Without this, an rtVar-rooted read (bridge skipped by the M8d rule)
+    // falls to `default: return ANY`, and the opt value is then coerced into
+    // ANY through boxAny, which returns the raw register unboxed for opt.
+    case 'dict': return optT(ot.elem);
     case 'obj': { if (mn === 'hasOwnProperty') return BOOL; if (mn === 'toString') return STR; if (mn === 'valueOf') return ot; const i = mn ? findField(ot.fields, mn) : -1; return i >= 0 ? (fieldIsOpt(ot.fields[i]) ? optT(ot.fields[i].ty) : ot.fields[i].ty) : ANY; }
     case 'cls': {
       const ci = findClass(c.fc, ot.name);
@@ -11582,6 +11661,25 @@ export function memberTarget(c, node, base) {
     }
     throw unsupported('OBJ_FIELD', 'no field ' + mn + ' on object shape');
   }
+  if (bt.k === 'dict') {
+    // (objfield) dynamic-field write on a Record: box the value into an
+    // any-pair and store it under the key. The read side returns opt<elem>
+    // (see genDictGet); the target's own ty is that opt type.
+    const elem = bt.elem;
+    dictElemTag(elem);
+    return {
+      ty: optT(elem), baseReg: base.borrow ? null : base.reg,
+      read: () => genDictGet(c, node, base, false),
+      write: (val) => {
+        const cv = c.coerce(val, elem);
+        const pair = c.boxAny(cv);
+        const key = dictKeyOf(c, node);
+        c.ins('call @__ts_dict_set(' + base.reg + ', ' + key.reg + ', ' + pair + ')');
+        c.ins('!' + key.reg);
+        c.ins('!' + pair);
+      },
+    };
+  }
   if (bt.k === 'arr' || bt.k === 'tup') {
     if (!node.computed) throw unsupported('ARR_MEMBER_WRITE', mn);
     return {
@@ -11879,6 +11977,62 @@ export function genMemberRead(c, e) {
   }
   return memberReadOf(c, e, base);
 }
+// The dictionary key for a member access: a static name (d.foo, d["foo"])
+// is a string literal; a computed non-literal key (d[k], d[char]) is
+// evaluated. Only string keys are accepted (the frozen translator rejects
+// non-string keys on a Record too — as OBJ_FIELD — so this matches it);
+// anything else rejects loudly here instead.
+function dictKeyOf(c, e) {
+  const mn = memberName(e);
+  if (mn !== null) return c.litStr(mn);
+  const kv = genExpr(c, e.property);
+  if (kv.ty.k === 'str' || (kv.ty.k === 'lit' && kv.ty.base.k === 'str')) return kv;
+  c.dropV(kv);
+  throw unsupported('DICT_KEY', 'dictionary key of ' + kv.ty.k + ' type');
+}
+// Dictionary read: d[key] (computed, runtime key) or d.name (static key).
+// Returns opt<elem> — present iff the key exists. The value is stored as an
+// any-pair (see __ts_dict_get); the pair is unboxed to elem on the present
+// path, and the absent path yields the element zero value with present 0.
+// Element types with no any-tag (union/opt/dict/date) reject loudly in
+// dictElemTag. dropBase: true when the caller owns the base value (genMember
+// read path — the base is dropped here); false when the base is owned by the
+// assignment target (memberTarget read closure — genAssign drops baseReg).
+function genDictGet(c, e, base, dropBase) {
+  const elem = base.ty.elem;
+  dictElemTag(elem);
+  const key = dictKeyOf(c, e);
+  const pair = c.fresh('r');
+  c.ins(pair + ' = call @__ts_dict_get(' + base.reg + ', ' + key.reg + ')');
+  if (dropBase) c.dropV(base);
+  c.ins('!' + key.reg);
+  const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
+  const pslot = c.fresh('s'); c.ins(pslot + ' = stack_alloc 8');
+  const present = c.fresh('r');
+  c.ins(present + ' = ne ' + pair + ', 0');
+  const Lhit = c.newLabel('DGH'), Lmiss = c.newLabel('DGM'), Lend = c.newLabel('DGE');
+  c.fn.br(present, Lhit, Lmiss);
+  c.fn.block(Lhit);
+  // (Fn.br already drops `present` at the start of both successors.)
+  const uv = c.coerce({ reg: pair, ty: ANY }, elem);
+  c.ins('store ' + slot + '+0, ' + uv.reg + ' as ' + saTy(elem));
+  c.ins('!' + uv.reg);
+  c.ins('store ' + pslot + '+0, 1 as i64');
+  c.fn.jmp(Lend);
+  c.fn.block(Lmiss);
+  // (Fn.br already drops `present` at the start of both successors.)
+  c.ins('!' + pair);
+  const z = zeroValue(c, elem);
+  if (z) { c.ins('store ' + slot + '+0, ' + z.reg + ' as ' + saTy(elem)); c.ins('!' + z.reg); }
+  c.ins('store ' + pslot + '+0, 0 as i64');
+  c.fn.jmp(Lend);
+  c.fn.block(Lend);
+  const out = c.fresh('r');
+  c.ins(out + ' = load ' + slot + '+0 as ' + saTy(elem));
+  const outPresent = c.fresh('r');
+  c.ins(outPresent + ' = load ' + pslot + '+0 as i64');
+  return { reg: out, ty: optT(elem), present: outPresent };
+}
 export function memberReadOf(c, e, base) {
   const mn = memberName(e);
   const bt = base.ty;
@@ -11965,6 +12119,14 @@ export function memberReadOf(c, e, base) {
       }
       c.dropV(base);
       return { reg: v, ty: fty };
+    }
+    case 'dict': {
+      // (objfield) dynamic-field read on a Record: opt<elem>, present iff
+      // the key exists. The bridge's typeOfMember still reports the bare
+      // element type for this read (its TypeJson drops the index signature);
+      // codegen (here) is authoritative — consumers that matter (genUnary !,
+      // assignment coerce opt->inner) dispatch on the value's own ty.
+      return genDictGet(c, e, base, true);
     }
     case 'cls': {
       const ci = findClass(c.fc, bt.name);
@@ -16863,6 +17025,113 @@ L_FMT:
     !r12
     !zz
     return r13
+
+`;
+// (objfield) Dictionary runtime (Record<string, V>): emitted only when the
+// program uses a dict (G.dictEnabled) — see the parts assembly below.
+// Keeping it out of PRELUDE2 preserves byte-identical output for programs
+// without a dict (same pattern as the batch-2 exception machinery).
+export const DICT_PRELUDE = `
+@__ts_dict_new() -> ptr:
+L_ENTRY:
+    d = alloc 8
+    store d+0, 0 as u64
+    return d
+
+@__ts_dict_get(d: ptr, k: ptr) -> ptr:
+L_ENTRY:
+    head = load d+0 as ptr
+    r = call @__ts_dict_get_from(head, k)
+    !head
+    !d
+    !k
+    return r
+
+@__ts_dict_get_from(cur: ptr, k: ptr) -> ptr:
+L_ENTRY:
+    isnull = eq cur, 0
+    br isnull -> L_MISS, L_CHK
+L_CHK:
+    !isnull
+    ekey = load cur+0 as ptr
+    eq = call @__ts_str_eq(ekey, k)
+    !ekey
+    br eq -> L_HIT, L_NEXT
+L_HIT:
+    !eq
+    v = load cur+8 as ptr
+    !cur
+    !k
+    return v
+L_NEXT:
+    !eq
+    nxt = load cur+16 as ptr
+    r = call @__ts_dict_get_from(nxt, k)
+    !nxt
+    !cur
+    !k
+    return r
+L_MISS:
+    !isnull
+    !cur
+    !k
+    return 0
+
+@__ts_dict_set(d: ptr, k: ptr, v: ptr) -> void:
+L_ENTRY:
+    head = load d+0 as ptr
+    call @__ts_dict_set_from(d, head, k, v)
+    !head
+    !d
+    !k
+    !v
+    return
+
+@__ts_dict_set_from(d: ptr, cur: ptr, k: ptr, v: ptr) -> void:
+L_ENTRY:
+    isnull = eq cur, 0
+    br isnull -> L_PREPEND, L_CHK
+L_CHK:
+    !isnull
+    ekey = load cur+0 as ptr
+    eq = call @__ts_str_eq(ekey, k)
+    !ekey
+    br eq -> L_HIT, L_NEXT
+L_HIT:
+    !eq
+    old = load cur+8 as ptr
+    store cur+8, v as ptr
+    !old
+    !cur
+    !d
+    !k
+    !v
+    return
+L_NEXT:
+    !eq
+    nxt = load cur+16 as ptr
+    call @__ts_dict_set_from(d, nxt, k, v)
+    !nxt
+    !cur
+    !d
+    !k
+    !v
+    return
+L_PREPEND:
+    !isnull
+    !cur
+    e = alloc 24
+    store e+0, k as ptr
+    store e+8, v as ptr
+    head = load d+0 as ptr
+    store e+16, head as ptr
+    !head
+    store d+0, e as ptr
+    !e
+    !d
+    !k
+    !v
+    return
 `;
 
 // ---------------- narrowing (typeof / null / discriminant guards) ----------------
@@ -18564,6 +18833,7 @@ export function genSegment(c, stmts, keyPrefix, nsQn) {
 export function translate(entryPath) {
   if (!__bridge) throw new Reject('BRIDGE_UNAVAILABLE', 'tssla_bridge.node could not be loaded' + (__bridgeErr ? ': ' + (__bridgeErr.message || __bridgeErr) : '') + ' -- refusing to run without the bridge (no silent fallback to hand-rolled typing)');
   try {
+  G.dictEnabled = false; // (objfield) reset before loadFile: resolveTypeNode sets it during collection
   const entryFc = loadFile(path.resolve(entryPath));
   // batch 2: the exception machinery is emitted only when some loaded file
   // can throw — programs without throws keep byte-identical batch-1 output.
@@ -18595,6 +18865,8 @@ export function translate(entryPath) {
   const parts = [];
   parts.push(PRELUDE.trim());
   parts.push(PRELUDE2.trim());
+  // (objfield) Dictionary runtime: only when the program uses a dict.
+  if (G.dictEnabled) parts.push(DICT_PRELUDE.trim());
   for (const cn of G.consts) parts.push(cn);
   for (const f of G.funcs) parts.push(f.trim());
   parts.push(mainFn.render().trim().replaceAll('__RT_SIZE__', String(total)));
