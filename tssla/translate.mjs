@@ -7,8 +7,11 @@
 //        keeps null/undefined distinct (here: distinct static types)
 //   6-3  exceptions = C_hybrid panic+try; batch 2 implements numeric throw
 //        + try/catch/finally (payload = JS number carried in the rt exception
-//        slot, observed at call/commit boundaries); string-message throws
-//        stay rejected (UNSUPPORTED_ERROR_MESSAGE)
+//        slot, observed at call/commit boundaries); the throw item adds the
+//        string-message surface: `throw new Error(<msg>)` and `throw <str>`
+//        carry the message in exc:str with a kind tag (0 number, 1 Error,
+//        2 plain string); catch binds the payload as number|string. The
+//        Error object itself is NOT a value (new Error stays rejected).
 //   6-4  classes = contract/vtable direct translation
 //   6-5  string = Utf8 (UTF-16 divergences recorded in DIVERGENCES)
 //   6-6  arrays/objects = header-len layout
@@ -395,22 +398,6 @@ export function rejectScan(program, fileCtx) {
         else if (n.generator) add(n, 'UNSUPPORTED_GENERATOR', 'generator (B class: state-machine lowering not in batch 1)');
         else if (n.async) add(n, 'UNSUPPORTED_ASYNC', 'async function (B class: executor lowering not in batch 1)');
         break;
-      case 'ThrowStatement': {
-        // 6-3 C_hybrid (batch 2): numeric throws are implemented; only the
-        // string-message shapes stay rejected here (statically decidable
-        // ones — a string-typed variable throw is rejected at codegen by
-        // type). `throw new Error(...)` must be caught here so the code
-        // stays UNSUPPORTED_ERROR_MESSAGE even though the catch body of a
-        // surrounding try is generated before the throwing function body.
-        const a = n.argument;
-        if (a && a.type === 'NewExpression' && isId(a.callee, 'Error'))
-          add(n, 'UNSUPPORTED_ERROR_MESSAGE', 'throw new Error: string-message surface undecided (6-3)');
-        else if (a && a.type === 'Literal' && typeof a.value === 'string')
-          add(n, 'UNSUPPORTED_ERROR_MESSAGE', 'throw string literal (6-3)');
-        else if (a && a.type === 'TemplateLiteral')
-          add(n, 'UNSUPPORTED_ERROR_MESSAGE', 'throw template string (6-3)');
-        break;
-      }
       case 'Literal':
         if (n.regex) add(n, 'UNSUPPORTED_REGEXP', 'RegExp literal (B class: no regexp engine yet)');
         break;
@@ -9559,12 +9546,18 @@ export class Ctx {
     this.loops = [];
     this.tryStack = [];      // [{unwind}] innermost last (batch 2, 6-3)
     this.pendingLabels = []; // label names waiting for their loop/switch/block
-    this.labels = 0;
     this.superName = opts.superName || null;
     this.isCtor = !!opts.isCtor;
     this.dead = false; // after terminator in current block flow (set by helpers that jump)
   }
-  newLabel(p) { return 'L_' + p + '_' + (this.labels++); }
+  // (throw) Labels are function-scoped in SA, and several Ctx objects can
+  // emit into one Fn (genMain: one fileCtx per loaded file). A per-Ctx
+  // counter restarts at 0 for each file, so the exception machinery's
+  // labels (XB/XK/...) collide in multi-file programs with throws
+  // (DuplicateLabel in main). The counter lives on the Fn instead --
+  // exactly like `fresh`, which already counts registers per-Fn.
+  // Single-Ctx functions keep identical numbering.
+  newLabel(p) { const n = (this.fn._labels = (this.fn._labels || 0) + 1) - 1; return 'L_' + p + '_' + n; }
   pushScope() { this.scopes.push(new Map()); }
   popScope() { this.scopes.pop(); }
   declare(name, info) { this.scopes[this.scopes.length - 1].set(name, info); }
@@ -17086,9 +17079,11 @@ export function capturedNamesOf(c, bodyStmts, extraNodes) {
   return names;
 }
 // ---------------- exceptions (batch 2, 6-3 C_hybrid) ----------------
-// A thrown JS value (numbers only; strings stay UNSUPPORTED_ERROR_MESSAGE)
-// is carried in two rt slots: exc:value (f64 payload) + exc:active (i64
-// flag). Throwing functions return their zero value with the flag set;
+// A thrown JS value is carried in rt slots: exc:value (f64 number payload)
+// + exc:str (ptr message string; null when the live payload is numeric)
+// + exc:kind (i64 tag: 0 number, 1 Error, 2 plain string) + exc:active
+// (i64 flag). Every throw sets all three payload slots (no stale payload).
+// Throwing functions return their zero value with the flag set;
 // emitCall skips calls while the flag is set, and excCheck — emitted at
 // statement boundaries and store commits — routes control to the innermost
 // try unwind block, or bails out of the function (zero return / main exit
@@ -17138,10 +17133,10 @@ export function excPropagate(c) {
   }
   excBail(c);
 }
-export function ensureExcSave(c) {
+export function ensureExcSave(c, ty) {
   G.excSaveN = (G.excSaveN || 0) + 1;
   const key = 'exc:save:' + G.excSaveN;
-  if (!G.rtVars.has(key)) { G.rtVars.set(key, { key, ty: NUM, initNode: null, fc: c.fc, name: key }); rtSlot(key); }
+  if (!G.rtVars.has(key)) { G.rtVars.set(key, { key, ty: ty || NUM, initNode: null, fc: c.fc, name: key }); rtSlot(key); }
   return key;
 }
 export function genFinallyUnwind(c, finalizer) {
@@ -17153,6 +17148,16 @@ export function genFinallyUnwind(c, finalizer) {
   const key = ensureExcSave(c);
   const sv = rtVarLoad(c, 'exc:value');
   rtVarStore(c, key, sv);
+  // (throw) park the FULL exception state, not just the numeric payload:
+  // an in-flight Error carries its message in exc:str + its kind tag, and
+  // a finalizer that throws-and-catches internally would otherwise clobber
+  // them while the parked exc:value is restored below.
+  const keyS = ensureExcSave(c, STR);
+  const ss = rtVarLoad(c, 'exc:str');
+  rtVarStore(c, keyS, ss);
+  const keyK = ensureExcSave(c, BOOL);
+  const sk = rtVarLoad(c, 'exc:kind');
+  rtVarStore(c, keyK, sk);
   excSetFlag(c, false);
   genStmt(c, finalizer);
   if (c.fn.terminated) return;
@@ -17164,11 +17169,23 @@ export function genFinallyUnwind(c, finalizer) {
   c.fn.block(Lres);
   const sv2 = rtVarLoad(c, key);
   rtVarStore(c, 'exc:value', sv2);
+  const ss2 = rtVarLoad(c, keyS);
+  rtVarStore(c, 'exc:str', ss2);
+  const sk2 = rtVarLoad(c, keyK);
+  rtVarStore(c, 'exc:kind', sk2);
   excSetFlag(c, true);
   excPropagate(c);
 }
 export function excSetFlag(c, on) {
   rtVarStore(c, 'exc:active', { reg: c.constI64(on ? 1 : 0), ty: BOOL });
+}
+export function excClearStr(c) {
+  // (throw) drop the stale string payload: store a null pointer directly.
+  // rtVarStore cannot express null for a STR slot (its coerce would
+  // stringify a numeric zero instead of nulling the pointer). The kind
+  // tag is authoritative for all consumers; this just leaves no dangling
+  // pointer behind.
+  c.ins('store rt+' + (rtSlot('exc:str') * 8) + ', 0 as ptr');
 }
 export function excRouteIfThrown(c, v) {
   // Called right after evaluating a value that is about to be returned or
@@ -17506,14 +17523,31 @@ export function genStmt(c, st) {
       c.fn.block(Lunwind);
       if (hasCatch) {
         excSetFlag(c, false);
-        const val = rtVarLoad(c, 'exc:value');
         const Lcu = hasFinally ? c.newLabel('XCU') : null;
         if (hasFinally) c.tryStack.push({ unwind: Lcu });
         c.pushScope();
         if (st.handler.param) {
-          const info = c.allocVar(st.handler.param.name, NUM, {});
-          c.storeVar(info, val);
-        } else c.dropV(val);
+          // (throw) the catch parameter binds the thrown PAYLOAD: the number
+          // for a numeric throw, the message string for an Error/string
+          // throw (kind 1/2). It is NOT the Error object: e.message rejects
+          // (UNION_MEMBER) and e instanceof Error rejects (INSTANCEOF); a
+          // caught Error prints as its message, and typeof e is 'string'
+          // (node: 'object') -- documented divergences, see RESULT.
+          const info = c.allocVar(st.handler.param.name, unionT([NUM, STR]), {});
+          const kind = rtVarLoad(c, 'exc:kind');
+          const isErr = c.fresh('r'); c.ins(isErr + ' = ne ' + kind.reg + ', 0'); c.ins('!' + kind.reg);
+          const Lerr = c.newLabel('XCE'), Lnum = c.newLabel('XCN'), Lend = c.newLabel('XCEND');
+          c.fn.br(isErr, Lerr, Lnum);
+          c.fn.block(Lerr);
+          const sv = rtVarLoad(c, 'exc:str');
+          c.storeVar(info, sv);
+          c.fn.jmp(Lend);
+          c.fn.block(Lnum);
+          const nv = rtVarLoad(c, 'exc:value');
+          c.storeVar(info, nv);
+          c.fn.jmp(Lend);
+          c.fn.block(Lend);
+        }
         genStmt(c, st.handler.body);
         c.popScope();
         if (hasFinally) c.tryStack.pop();
@@ -17537,13 +17571,49 @@ export function genStmt(c, st) {
     }
     case 'ThrowStatement': {
       const a = st.argument;
-      const at = a ? typeOfExpr(c, a) : UNDEF;
-      if ((a && a.type === 'NewExpression' && isId(a.callee, 'Error')) || at.k === 'str' || (at.k === 'lit' && at.base.k === 'str'))
-        throw new Reject('UNSUPPORTED_ERROR_MESSAGE', 'throw: string-message surface undecided (6-3)');
-      if (!a || !(at.k === 'num' || at.k === 'enum' || (at.k === 'lit' && at.base.k === 'num')))
-        throw unsupported('THROW_TYPE', 'throw of ' + (a ? at.k : 'nothing') + ' (only number payloads, 6-3)');
-      const v = genExpr(c, a);
-      rtVarStore(c, 'exc:value', v);
+      // (throw) `throw new Error(<msg>)` -- the builtin Error only (a
+      // user-declared class named Error is a normal value, not this).
+      // The Error object itself is not a value (new Error stays
+      // UNSUPPORTED_NEW_Error); the throw lowers to the message-string
+      // payload. Detected structurally BEFORE typing: the bridge types
+      // `new Error(...)` as the lib Error class, which the mapper cannot
+      // map, so typeOfExpr on it would reject first.
+      if (a && a.type === 'NewExpression' && isId(a.callee, 'Error') && !findClass(c.fc, 'Error')) {
+        const msgArg = (a.arguments && a.arguments[0]) || null;
+        let mv;
+        if (!msgArg) mv = c.litStr('');
+        else {
+          const mt = typeOfExpr(c, msgArg);
+          const mb = mt.k === 'lit' ? mt.base : mt;
+          if (mb.k === 'str') mv = genExpr(c, msgArg);
+          else if (mb.k === 'undef') mv = c.litStr('');
+          else if (mb.k === 'null') mv = c.litStr('null');
+          else if (mb.k === 'num' || mb.k === 'enum' || mb.k === 'bool') mv = c.toStr(genExpr(c, msgArg));
+          else throw unsupported('THROW_TYPE', 'throw new Error(...) with ' + mt.k + ' message (only string/number/boolean/null messages, 6-3)');
+        }
+        // (throw) Error payload: message in exc:str, kind 1, value cleared.
+        rtVarStore(c, 'exc:str', mv);
+        rtVarStore(c, 'exc:kind', { reg: c.constI64(1), ty: BOOL });
+        rtVarStore(c, 'exc:value', { reg: c.constF64(0), ty: NUM });
+      } else {
+        const at = a ? typeOfExpr(c, a) : UNDEF;
+        const ab = at.k === 'lit' ? at.base : at;
+        if (ab.k === 'str') {
+          // (throw) `throw <string>`: the string itself is the message
+          // payload (kind 2: no "Error: " prefix when uncaught).
+          const v = genExpr(c, a);
+          rtVarStore(c, 'exc:str', v);
+          rtVarStore(c, 'exc:kind', { reg: c.constI64(2), ty: BOOL });
+          rtVarStore(c, 'exc:value', { reg: c.constF64(0), ty: NUM });
+        } else if (a && (ab.k === 'num' || ab.k === 'enum')) {
+          const v = genExpr(c, a);
+          rtVarStore(c, 'exc:value', v);
+          rtVarStore(c, 'exc:kind', { reg: c.constI64(0), ty: BOOL });
+          excClearStr(c);
+        } else {
+          throw unsupported('THROW_TYPE', 'throw of ' + (a ? at.k : 'nothing') + ' (only number/string payloads, 6-3)');
+        }
+      }
       excSetFlag(c, true);
       const top = c.tryStack[c.tryStack.length - 1];
       if (top) {
@@ -18380,9 +18450,41 @@ export function genMain(entryFc) {
     genSegment(c2, fc.program.body, 'mod:' + fc.prefix + ':', null);
   }
   if (G.excEnabled) {
-    // uncaught throw at top level: loud exit 1 via the L_TS_UNCAUGHT block
+    // uncaught throw at top level: print the payload to stderr, loud exit 1
+    // via the L_TS_UNCAUGHT block. kind 1 = Error ("Error: <msg>"), kind 2 =
+    // plain string ("<msg>"), kind 0 = number. No JS stack trace: SA has no
+    // call-stack introspection here (documented divergence, see RESULT).
     if (!fn.terminated) fn.jmp('L_TS_OK');
     fn.block('L_TS_UNCAUGHT');
+    const kind = rtVarLoad(mc, 'exc:kind');
+    const k1 = mc.fresh('r'); mc.ins(k1 + ' = eq ' + kind.reg + ', 1');
+    const k2 = mc.fresh('r'); mc.ins(k2 + ' = eq ' + kind.reg + ', 2');
+    mc.ins('!' + kind.reg);
+    const Lerr = mc.newLabel('XUE'), Lchk = mc.newLabel('XUC'), Lstr = mc.newLabel('XUS'), Lnum = mc.newLabel('XUN'), Lexit = mc.newLabel('XUX');
+    fn.br(k1, Lerr, Lchk);
+    fn.block(Lerr);
+    // (throw) k2 is only consumed on the Lchk path (by its br): drop it here
+    // too, or the join at Lexit sees a PhiStateConflict (Consumed on the
+    // Lchk paths, Untracked on this one).
+    mc.ins('!' + k2);
+    printConstE(mc, true, 'Error: ');
+    const sv = rtVarLoad(mc, 'exc:str');
+    printValue(mc, sv, true);
+    printConstE(mc, true, '\n');
+    fn.jmp(Lexit);
+    fn.block(Lchk);
+    fn.br(k2, Lstr, Lnum);
+    fn.block(Lstr);
+    const sv2 = rtVarLoad(mc, 'exc:str');
+    printValue(mc, sv2, true);
+    printConstE(mc, true, '\n');
+    fn.jmp(Lexit);
+    fn.block(Lnum);
+    const nv = rtVarLoad(mc, 'exc:value');
+    printValue(mc, nv, true);
+    printConstE(mc, true, '\n');
+    fn.jmp(Lexit);
+    fn.block(Lexit);
     mc.ins('!rt');
     mc.ins('return 1');
     fn.block('L_TS_OK');
@@ -18475,6 +18577,8 @@ export function translate(entryPath) {
   if (G.excEnabled) {
     if (!G.rtVars.has('exc:active')) { G.rtVars.set('exc:active', { key: 'exc:active', ty: BOOL, initNode: null, fc: entryFc, name: 'exc:active' }); rtSlot('exc:active'); }
     if (!G.rtVars.has('exc:value')) { G.rtVars.set('exc:value', { key: 'exc:value', ty: NUM, initNode: null, fc: entryFc, name: 'exc:value' }); rtSlot('exc:value'); }
+    if (!G.rtVars.has('exc:str')) { G.rtVars.set('exc:str', { key: 'exc:str', ty: STR, initNode: null, fc: entryFc, name: 'exc:str' }); rtSlot('exc:str'); }
+    if (!G.rtVars.has('exc:kind')) { G.rtVars.set('exc:kind', { key: 'exc:kind', ty: BOOL, initNode: null, fc: entryFc, name: 'exc:kind' }); rtSlot('exc:kind'); }
   }
   let mainFn = null;
   for (let iter = 0; iter < 4; iter++) {
