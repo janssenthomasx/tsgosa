@@ -9661,6 +9661,7 @@ export class Ctx {
     this.typeEnv = opts.typeEnv || {};
     this.captures = opts.captures || new Map(); // name -> {off, cell, ty, isThis}
     this.scopes = [new Map()];
+    this.memberNarrows = []; // (mlq) stack of Maps: member-path key -> {ty, orig}, flow-sensitive member narrowing
     this.loops = [];
     this.tryStack = [];      // [{unwind}] innermost last (batch 2, 6-3)
     this.pendingLabels = []; // label names waiting for their loop/switch/block
@@ -10321,6 +10322,9 @@ export function typeOfExpr(c, e) {
       return ANY;
     }
     case 'MemberExpression': return typeOfMember(c, e);
+    // (mlq) Optional chaining: the type is the inner access's type (the
+    // bridge reports the `?.` result as opt<T> via typeOfMember).
+    case 'ChainExpression': return typeOfExpr(c, e.expression);
     case 'CallExpression': return typeOfCall(c, e);
     case 'ArrayExpression': {
       const ts = e.elements.filter(Boolean).map(el => el.type === 'SpreadElement' ? elemTyOf(typeOfExpr(c, el.argument), 0) : typeOfExpr(c, el));
@@ -10810,6 +10814,10 @@ export function genExpr(c, e) {
     case 'AwaitExpression': throw unsupported('ASYNC', 'await outside async (scan should have caught)');
     case 'SpreadElement': throw unsupported('SPREAD', 'spread in expression position');
     case 'ParenthesizedExpression': return genExpr(c, e.expression);
+    // (mlq) Optional chaining (`a?.b`, `a?.b()`): oxc wraps the access in a
+    // ChainExpression; unwrap it — the inner optional member/call is handled
+    // by genMemberRead (optChainRead) / the call path.
+    case 'ChainExpression': return genExpr(c, e.expression);
     default: throw unsupported('EXPR_' + e.type, 'expression form ' + e.type);
   }
 }
@@ -11694,6 +11702,9 @@ export function resolveTarget(c, node) {
     throw unsupported('UNBOUND_ASSIGN', 'assignment to unbound ' + name);
   }
   if (node.type === 'MemberExpression') {
+    // (mlq) A write to a member path invalidates its flow-sensitive
+    // narrowing (the member may hold a new value now, possibly absent).
+    invalidateMemberNarrow(c, memberPathKey(node));
     // qualified namespace var: Util.Inner.v = ...
     const q = resolveQualified(c, node);
     if (q && q.kind === 'var') return { ty: q.info.ty, read: () => rtVarLoad(c, q.info.key), write: (val) => rtVarStore(c, q.info.key, val) };
@@ -12175,7 +12186,10 @@ export function genMemberRead(c, e) {
     if (base.present) c.ins('!' + base.present);
     base = { reg: base.reg, ty: base.ty.inner };
   }
-  return memberReadOf(c, e, base);
+  // (mlq) Flow-sensitive member narrowing: a guarded member reads as its
+  // narrowed (non-null) type, so memberTarget accepts the base for writes.
+  const __mr = memberReadOf(c, e, base);
+  return maybeNarrowMemberRead(c, e, __mr);
 }
 // The dictionary key for a member access: a static name (d.foo, d["foo"])
 // is a string literal; a computed non-literal key (d[k], d[char]) is
@@ -12407,7 +12421,7 @@ export function optChainRead(c, e, base) {
   // base.reg still owned here; memberReadOf consumes it
   let v = memberReadOf(c, { ...e, optional: false }, fakeBase);
   v = c.coerce(v, outTy);
-  c.ins('store ' + slot + '+0, ' + v.reg + ' as ' + saTy(outTy));
+  c.ins('store ' + slot + '+0, ' + v.reg + ' as ' + saTyVal(outTy));
   c.ins('!' + v.reg);
   c.ins('store ' + pslot + '+0, ' + (v.present || '1') + ' as i64');
   if (v.present) c.ins('!' + v.present);
@@ -12418,7 +12432,7 @@ export function optChainRead(c, e, base) {
   c.fn.jmp(Le);
   c.fn.block(Le);
   const out = { reg: c.fresh('r'), ty: outTy };
-  c.ins(out.reg + ' = load ' + slot + '+0 as ' + saTy(outTy));
+  c.ins(out.reg + ' = load ' + slot + '+0 as ' + saTyVal(outTy));
   out.present = c.fresh('r');
   c.ins(out.present + ' = load ' + pslot + '+0 as i64');
   return out;
@@ -17404,8 +17418,99 @@ export function narrowByNull(cur, kind, positive) {
   if (cur.k === 'opt' && kind === 'undef') return positive ? UNDEF : cur.inner;
   return null;
 }
+// ---------------- (mlq) flow-sensitive member narrowing ----------------
+// A member path is a chain of non-computed Identifier members rooted at
+// `this` or a plain identifier, e.g. `this.tail`, `this.head.next`.
+// memberPathKey returns a stable dotted key for such a path, or null.
+export function memberPathKey(node) {
+  if (!node || node.type !== 'MemberExpression' || node.computed) return null;
+  const parts = [];
+  let n = node;
+  while (n && n.type === 'MemberExpression' && !n.computed && n.property && n.property.type === 'Identifier') {
+    parts.unshift(n.property.name);
+    n = n.object;
+  }
+  if (n && n.type === 'ThisExpression') { parts.unshift('this'); return parts.join('.'); }
+  if (n && n.type === 'Identifier') { parts.unshift(n.name); return parts.join('.'); }
+  return null;
+}
+// Static type of a member field, hand-rolled (no bridge query): for a cls
+// base, the field's substituted type (opt-wrapped when the field is `?`);
+// for an obj base, the field's type. Returns null when undetermined.
+export function memberFieldTy(c, e) {
+  if (!e || e.type !== 'MemberExpression' || e.computed || !e.property || e.property.type !== 'Identifier') return null;
+  const mn = e.property.name;
+  let ot = null;
+  try {
+    if (e.object.type === 'ThisExpression') ot = c.clsName ? clsT(c.clsName) : null;
+    else ot = typeOfExpr(c, e.object);
+  } catch (_) { return null; }
+  if (!ot) return null;
+  if (ot.k === 'opt') ot = ot.inner;
+  if (ot.k === 'cls') {
+    const ci = findClass(c.fc, ot.name);
+    if (!ci) return null;
+    const lay = classLayout(ci);
+    const f = lay.fields.find(x => x.name === mn);
+    if (!f) return null;
+    const fty = substFieldTy(c, ci, ot, f);
+    if (!fty) return null;
+    if (fty.k === 'opt') return fty;
+    return fieldIsOpt(f) ? optT(fty) : fty;
+  }
+  if (ot.k === 'obj') {
+    const fi = findField(ot.fields, mn);
+    if (fi < 0) return null;
+    const f = ot.fields[fi];
+    const fty = f.ty;
+    if (!fty) return null;
+    if (fty.k === 'opt') return fty;
+    return fieldIsOpt(f) ? optT(fty) : fty;
+  }
+  return null;
+}
+// Narrowed type for a member whose static type is mt, given whether the
+// test implies the member is non-null. Only the non-null direction is
+// narrowed, and only for opt types (opt -> inner). The null direction is
+// left un-narrowed (a read stays opt, which is correct for an absent
+// member), and unions are not member-narrowed: a union member is boxed,
+// so narrowing it to a payload type would need an unboxing path (like
+// withNarrowed's needsUnbox); that is out of scope for this segment.
+export function memberNarrowFor(mt, impliesNonNull) {
+  if (!mt || !impliesNonNull) return null;
+  if (mt.k === 'opt') return mt.inner;
+  return null;
+}
+// Look up a member narrowing for a path key (innermost scope first).
+export function lookupMemberNarrow(c, key) {
+  if (!key || !c.memberNarrows) return null;
+  for (let i = c.memberNarrows.length - 1; i >= 0; i--) {
+    const v = c.memberNarrows[i].get(key);
+    if (v) return v;
+  }
+  return null;
+}
+// A write to a member path invalidates its narrowing at every level.
+export function invalidateMemberNarrow(c, key) {
+  if (!key || !c.memberNarrows) return;
+  for (const m of c.memberNarrows) m.delete(key);
+}
+// If this member path is narrowed and the read produced an opt value,
+// strip the opt: the guard proved the member present, so the value is
+// the inner type. (The present flag, if any, is dropped here.)
+export function maybeNarrowMemberRead(c, e, v) {
+  if (!v || !v.ty || v.ty.k !== 'opt') return v;
+  const key = memberPathKey(e);
+  if (!key) return v;
+  const narrowed = lookupMemberNarrow(c, key);
+  if (!narrowed) return v;
+  if (v.present) c.ins('!' + v.present);
+  return { ...v, ty: v.ty.inner, present: undefined };
+}
+
 export function narrowBindings(c, test, whenTrue) {
   const out = [];
+  const memberOut = []; // (mlq) [pathKey, narrowedTy, origTy] for member null tests
   const curTyOf = (name) => {
     const info = c.lookup(name);
     if (info) return info.ty;
@@ -17418,6 +17523,16 @@ export function narrowBindings(c, test, whenTrue) {
     if (!t) return;
     if (t.type === 'LogicalExpression' && t.operator === '&&' && wt) { collect(t.left, true); collect(t.right, true); return; }
     if (t.type === 'UnaryExpression' && t.operator === '!') { collect(t.argument, !wt); return; }
+    // (mlq) A bare member test: `if (this.tail)` / `if (!this.tail)` narrows
+    // the member to non-null (truthy) or null (falsy).
+    if (t.type === 'MemberExpression') {
+      const key = memberPathKey(t);
+      if (key) {
+        const mt = memberFieldTy(c, t);
+        if (mt) { const n = memberNarrowFor(mt, wt); if (n) memberOut.push([key, n, mt]); }
+      }
+      return;
+    }
     if (t.type !== 'BinaryExpression' || !['===', '!==', '==', '!='].includes(t.operator)) return;
     const positive = (t.operator === '===' || t.operator === '==') === wt;
     const typeofSide = (a, b) => a.type === 'UnaryExpression' && a.operator === 'typeof' && a.argument.type === 'Identifier' && b.type === 'Literal' && typeof b.value === 'string' ? { name: a.argument.name, lit: b.value } : null;
@@ -17434,6 +17549,18 @@ export function narrowBindings(c, test, whenTrue) {
       if (cur) { const n = narrowByNull(cur, ns.kind, positive); if (n) out.push([ns.name, n, cur]); }
       return;
     }
+    // (mlq) A member null test: `this.tail === null` / `!== null` (and the
+    // undefined forms) narrows the member path. No early return here: the
+    // same test can also be a discriminant test (discSide below).
+    const memberNullSide = (a, b) => a.type === 'MemberExpression' && ((b.type === 'Literal' && b.value === null) || (b.type === 'Identifier' && b.name === 'undefined')) ? { node: a, kind: b.type === 'Literal' ? 'null' : 'undef' } : null;
+    const mns = memberNullSide(t.left, t.right) || memberNullSide(t.right, t.left);
+    if (mns) {
+      const key = memberPathKey(mns.node);
+      if (key) {
+        const mt = memberFieldTy(c, mns.node);
+        if (mt) { const n = memberNarrowFor(mt, !positive); if (n) memberOut.push([key, n, mt]); }
+      }
+    }
     const discSide = (a, b) => a.type === 'MemberExpression' && a.object.type === 'Identifier' && b.type === 'Literal' ? { name: a.object.name, field: memberName(a), lit: b.value } : null;
     const ds = discSide(t.left, t.right) || discSide(t.right, t.left);
     if (ds && ds.field) {
@@ -17449,10 +17576,12 @@ export function narrowBindings(c, test, whenTrue) {
     }
   };
   collect(test, whenTrue);
+  out.members = memberOut; // (mlq) member-path narrowings, applied by withNarrowed
   return out;
 }
 export function withNarrowed(c, bindings, fn) {
-  if (!bindings.length) { fn(); return; }
+  const members = bindings.members || []; // (mlq) member-path narrowings
+  if (!bindings.length && !members.length) { fn(); return; }
   c.pushScope();
   const savedCaps = [];
   for (const [name, ty, origTy] of bindings) {
@@ -17486,8 +17615,15 @@ export function withNarrowed(c, bindings, fn) {
     if (cap) { savedCaps.push([name, cap]); c.captures.set(name, { ...cap, ty }); continue; }
     if (rv) c.declare(name, { ty, rtKey: rv.key, kind: 'rt' });
   }
+  // (mlq) Member narrowings live on a stack of Maps, pushed/popped with
+  // this scope so a write (or leaving the scope) restores the true type.
+  if (!c.memberNarrows) c.memberNarrows = [];
+  const mMap = new Map();
+  for (const [key, ty, origTy] of members) mMap.set(key, { ty, orig: origTy });
+  c.memberNarrows.push(mMap);
   try { fn(); } finally {
     for (const [name, cap] of savedCaps) c.captures.set(name, cap);
+    c.memberNarrows.pop();
     c.popScope();
   }
 }
@@ -17733,11 +17869,42 @@ export function takeLabels(c) {
   return ls.length ? ls : null;
 }
 
+// (mlq) Does this statement definitely exit the current block's flow
+// (return / throw / break / continue, or a block / if whose every path does)?
+// A block exits when any of its statements does (an earlier exiting statement
+// diverts control before the rest can run); a loop never counts.
+export function stmtAlwaysExits(st) {
+  if (!st) return false;
+  if (st.type === 'ReturnStatement' || st.type === 'ThrowStatement' || st.type === 'BreakStatement' || st.type === 'ContinueStatement') return true;
+  if (st.type === 'BlockStatement') return st.body.some(s => stmtAlwaysExits(s));
+  if (st.type === 'IfStatement') return !!st.alternate && stmtAlwaysExits(st.consequent) && stmtAlwaysExits(st.alternate);
+  return false;
+}
 export function genBlock(c, stmts) {
-  for (const st of stmts) {
+  for (let i = 0; i < stmts.length; i++) {
     if (c.fn.terminated) break;
+    const st = stmts[i];
     genStmt(c, st);
     excCheck(c);
+    // (mlq) Post-if (early-return) narrowing: when one side of an if
+    // definitely exits, the rest of the block only runs with the test's
+    // other value - narrow the remaining statements accordingly.
+    if (st.type === 'IfStatement' && i + 1 < stmts.length) {
+      let post = null;
+      if (stmtAlwaysExits(st.consequent) && !stmtAlwaysExits(st.alternate)) post = narrowBindings(c, st.test, false);
+      else if (stmtAlwaysExits(st.alternate) && !stmtAlwaysExits(st.consequent)) post = narrowBindings(c, st.test, true);
+      if (post && (post.length || (post.members && post.members.length))) {
+        const rest = stmts.slice(i + 1);
+        withNarrowed(c, post, () => {
+          for (const rst of rest) {
+            if (c.fn.terminated) break;
+            genStmt(c, rst);
+            excCheck(c);
+          }
+        });
+        return;
+      }
+    }
   }
 }
 export function genStmt(c, st) {
