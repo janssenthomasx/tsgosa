@@ -9885,24 +9885,26 @@ export class Ctx {
       }
     }
     if (val.ty.k === 'union' && t.k !== 'union' && t.k !== 'any' && t.k !== 'opt') {
+      // DR4 (extended): a union-box coercion to any non-union target must not
+      // blindly read the payload: with no tag check the wrong member's payload
+      // is silently misread as the target value (P2-7 dr4-v1b/dr4-v4 print 0
+      // for h; the bool arm returned the payload as-is, the num/enum arm
+      // bitcast it as f64, the null/undef arm discarded it, and the fallthrough
+      // below bitcast it as ptr for str/sym/date/fn -- all the same hole).
+      // Reject loudly unless the box's known member exactly matches the target
+      // (val.knownMember, set only by genArrayLiteral for array-literal-built
+      // boxes and forwarded by the arr->tup branch; a variable-held union
+      // carries no such knowledge and still rejects). A lit member/target is
+      // compared by its base type. The arms below then run only on known-good
+      // boxes, so their payload handling is correct by construction.
+      const known = val.knownMember && val.knownMember.k === 'lit' ? val.knownMember.base : val.knownMember;
+      const tBase = t.k === 'lit' ? t.base : t;
+      if (!(known && typeKey(known) === typeKey(tBase))) throw unsupported('ANY_ESCAPE', 'union value into ' + t.k + ' type without a tag check (6-7)');
       const pay = this.fresh('r'); this.ins(pay + ' = load ' + val.reg + '+8 as i64');
       this.ins('!' + val.reg);
       if (t.k === 'bool') return { reg: pay, ty: t };
       if (t.k === 'num' || t.k === 'enum' || (t.k === 'lit' && t.base.k === 'num')) { const f = this.fresh('r'); this.ins(f + ' = bitcast ' + pay + ' as f64'); this.ins('!' + pay); return { reg: f, ty: t }; }
       if (t.k === 'null' || t.k === 'undef') { this.ins('!' + pay); return { reg: this.constI64(0), ty: t }; }
-      // DR4: union -> reference type (arr/obj/cls/tup) must not blindly bitcast the
-      // union-box payload to a pointer: with no tag check the wrong member's payload
-      // is silently misread as the target pointer (P2-7 dr4-v1b/dr4-v4 print 0 for h).
-      // Reject loudly instead of mistranslating.
-      // DR4 narrowing: a union box built by an array literal in this same
-      // expression carries its slot's known member type (val.knownMember,
-      // forwarded by the arr->tup branch from genArrayLiteral). When it is
-      // exactly the target type, the payload extraction below is correct by
-      // construction (kruskal/t_unann2 `return [<arr>, <num>]`); a
-      // variable-held union (v3b `return x`) carries no such knowledge and
-      // still rejects. A lit member is compared by its base type.
-      const known = val.knownMember && val.knownMember.k === 'lit' ? val.knownMember.base : val.knownMember;
-      if ((t.k === 'arr' || t.k === 'obj' || t.k === 'cls' || t.k === 'tup') && !(known && typeKey(known) === typeKey(t))) throw unsupported('ANY_ESCAPE', 'union value into ' + t.k + ' type without a tag check (6-7)');
       const p = this.fresh('r'); this.ins(p + ' = bitcast ' + pay + ' as ptr'); this.ins('!' + pay);
       return { reg: p, ty: t };
     }
