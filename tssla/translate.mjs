@@ -243,6 +243,7 @@ export const enumT = (name) => ({ k: 'enum', name });
 export const tpT = (name) => ({ k: 'tp', name });
 export const optT = (inner) => ({ k: 'opt', inner });
 export const dictT = (elem) => ({ k: 'dict', elem }); // string-keyed dictionary: Record<string, elem> (objfield)
+export const setT = (elem) => ({ k: 'set', elem }); // builtin Set<elem> (prim_set): heap header over any-pair nodes
 // Any-tag of a dictionary element type, for the any-pair the dict stores.
 // Throws (loud) for element types with no tag (union/opt/dict/date/void):
 // those cannot round-trip through an any-pair (boxAny would return the raw
@@ -252,6 +253,17 @@ export function dictElemTag(ty) {
   if (ty.k === 'lit') ty = ty.base;
   const tag = { num: 0, str: 1, bool: 2, null: 3, undef: 4, arr: 5, obj: 6, cls: 6, fn: 7, sym: 8, enum: 0, tup: 5 }[ty.k];
   if (tag === undefined) throw unsupported('DICT_ELEM', 'dictionary element type ' + ty.k + ' has no any-tag');
+  return tag;
+}
+
+// Any-tag of a Set element type — the same any-pair tag table as dictElemTag
+// (a Set stores any-pairs). Throws (loud) for element types with no tag
+// (any/union/opt/dict/date/void): those cannot round-trip through an any-pair.
+export function setElemTag(ty) {
+  if (!ty) throw unsupported('SET_ELEM', 'missing element type');
+  if (ty.k === 'lit') ty = ty.base;
+  const tag = { num: 0, str: 1, bool: 2, null: 3, undef: 4, arr: 5, obj: 6, cls: 6, fn: 7, sym: 8, enum: 0, tup: 5 }[ty.k];
+  if (tag === undefined) throw unsupported('SET_ELEM', 'set element type ' + ty.k + ' has no any-tag');
   return tag;
 }
 
@@ -278,6 +290,7 @@ function typeKeyInner(t, seen) {
     case 'enum': return 'enum<' + t.name + '>';
     case 'opt': return 'opt<' + typeKey(t.inner, seen) + '>';
     case 'dict': return 'dict<' + typeKey(t.elem, seen) + '>';
+    case 'set': return 'set<' + typeKey(t.elem, seen) + '>';
     case 'tp': return 'tp<' + t.name + '>';
     case 'lit': return 'lit<' + t.base.k + ':' + JSON.stringify(t.value) + '>';
     case 'obj2': return 'obj';
@@ -308,6 +321,7 @@ function substTypeR(t, map, seen) {
     case 'union': { const r = unionT([]); seen.set(t, r); r.opts = t.opts.map(o => substTypeR(o, map, seen)); return r; }
     case 'opt': { const r = optT(null); seen.set(t, r); r.inner = substTypeR(t.inner, map, seen); return r; }
     case 'dict': { const r = dictT(null); seen.set(t, r); r.elem = substTypeR(t.elem, map, seen); return r; }
+    case 'set': { const r = setT(null); seen.set(t, r); r.elem = substTypeR(t.elem, map, seen); return r; }
     case 'cls': return t.targs ? clsT(t.name, t.targs.map(x => substTypeR(x, map, seen))) : t;
     default: return t;
   }
@@ -345,6 +359,7 @@ export const G = {
   strLits: [],             // [{key, bytes}] materialized in rt
   symDecls: 0,
   dictEnabled: false, // (objfield) set when a Record<string, V> resolves to a dict
+  setEnabled: false, // (prim_set) set when a Set<T> resolves (type or new Set)
 };
 export function rtSlot(key, comment) {
   if (G.rtIndex.has(key)) return G.rtIndex.get(key);
@@ -445,8 +460,8 @@ export function rejectScan(program, fileCtx) {
         if (isId(n.callee, 'RegExp')) add(n, 'UNSUPPORTED_REGEXP', 'new RegExp (B class: no regexp engine yet)');
         if (isId(n.callee, 'Function')) add(n, 'UNSUPPORTED_DYNAMIC_EXEC', 'new Function()');
         if (isId(n.callee, 'Proxy')) add(n, 'UNSUPPORTED_REFLECT_META', 'new Proxy()');
-        if (isId(n.callee, 'Map') || isId(n.callee, 'Set') || isId(n.callee, 'WeakMap') || isId(n.callee, 'WeakSet'))
-          add(n, 'UNSUPPORTED_MAP_SET', 'Map/Set (B class: sa_std native helpers not in batch 1)');
+        if (isId(n.callee, 'Map') || isId(n.callee, 'WeakMap') || isId(n.callee, 'WeakSet'))
+          add(n, 'UNSUPPORTED_MAP_SET', 'Map/WeakMap/WeakSet (B class: sa_std native helpers not in batch 1)');
         break;
       case 'AssignmentExpression': {
         // prototype mutation: any assignment whose target chain mentions .prototype
@@ -761,7 +776,8 @@ function resolveTypeRef(tn, fc, tps) {
       if (a.k === 'union') { const o = a.opts.filter(x => name === 'Exclude' ? !match(x) : match(x)); return o.length === 0 ? VOID : o.length === 1 ? o[0] : unionT(o); }
       return name === 'Exclude' ? (match(a) ? VOID : a) : (match(a) ? a : VOID);
     }
-    case 'Map': case 'Set': throw unsupported('MAP_SET', 'Map/Set type');
+    case 'Map': throw unsupported('MAP_SET', 'Map type');
+    case 'Set': { G.setEnabled = true; return setT(args[0] ? resolveTypeNode(args[0], fc, tps) : ANY); }
   }
   if (fc.enums.has(name)) return enumT(name);
   if (fc.classes.has(name)) {
@@ -1267,6 +1283,7 @@ export function saTy(t) {
     case 'lit': return saTy(t.base);
     case 'bool': return 'i64';
     case 'dict': return 'ptr'; // a dict is a heap header pointer
+    case 'set': return 'ptr'; // a set is a heap header pointer
     case 'void': return 'void';
     default: return 'ptr';
   }
@@ -9805,6 +9822,10 @@ export class Ctx {
     // branch below coerces the inner value first).
     if (val.ty.k === 'dict' && t.k !== 'dict' && t.k !== 'opt') throw unsupported('DICT_COERCE', 'dictionary value into ' + t.k + ' type');
     if (val.ty.k === 'dict' && t.k === 'dict' && typeKey(val.ty.elem) !== typeKey(t.elem)) throw unsupported('DICT_ELEM', 'dictionary element type changes (' + typeKey(val.ty.elem) + ' -> ' + typeKey(t.elem) + ')');
+    // (prim_set) A set is a heap header pointer over any-pair nodes, same as
+    // a dict: only set<->set with the same element type is compatible.
+    if (val.ty.k === 'set' && t.k !== 'set' && t.k !== 'opt') throw unsupported('SET_COERCE', 'set value into ' + t.k + ' type');
+    if (val.ty.k === 'set' && t.k === 'set' && typeKey(val.ty.elem) !== typeKey(t.elem)) throw unsupported('SET_ELEM', 'set element type changes (' + typeKey(val.ty.elem) + ' -> ' + typeKey(t.elem) + ')');
     if (t.k === 'dict' && val.ty.k === 'obj') return this.coerceObjToDict(val, t);
     if (t.k === 'any' && val.ty.k !== 'any') return { reg: this.boxAny(val), ty: ANY };
     // (pidx-census) any into a union: if no member is any, the value cannot
@@ -10300,7 +10321,7 @@ export function typeOfExpr(c, e) {
   // error propagates unchanged.
   let __bt = null;
   try {
-    __bt = (e.type === 'ArrayExpression' || (e.type === 'CallExpression' && e.callee && e.callee.type === 'Identifier' && findFunction(c.fc, e.callee.name)) || __isRtVarRoot) ? null : bridgeQueryType(c, e);
+    __bt = (e.type === 'ArrayExpression' || (e.type === 'CallExpression' && e.callee && e.callee.type === 'Identifier' && findFunction(c.fc, e.callee.name)) || __isRtVarRoot || (e.type === 'NewExpression' && e.callee && e.callee.type === 'Identifier' && e.callee.name === 'Set')) ? null : bridgeQueryType(c, e);
   } catch (__be) {
     if (!(__be && __be.code === 'UNSUPPORTED_RECURSIVE_TYPE')) throw __be;
   }
@@ -10328,6 +10349,15 @@ export function typeOfExpr(c, e) {
     // bridge reports the `?.` result as opt<T> via typeOfMember).
     case 'ChainExpression': return typeOfExpr(c, e.expression);
     case 'CallExpression': return typeOfCall(c, e);
+    case 'NewExpression': {
+      // (prim_set) `new Set<T>()`: the bridge cannot map the builtin Set
+      // TypeJson (see edit 14), so type it hand-rolled from the type args.
+      if (e.callee && e.callee.type === 'Identifier' && e.callee.name === 'Set') {
+        const targs = ((e.typeArguments && e.typeArguments.params) || []).map(a => resolveTypeNode(a, c.fc, new Set()));
+        return setT(targs[0] || ANY);
+      }
+      return ANY;
+    }
     case 'ArrayExpression': {
       const ts = e.elements.filter(Boolean).map(el => el.type === 'SpreadElement' ? elemTyOf(typeOfExpr(c, el.argument), 0) : typeOfExpr(c, el));
       if (!ts.length) return arrT(ANY);
@@ -13442,6 +13472,37 @@ export function genMemberCall(c, e) {
       if (mn === 'toString') return c.toStr(base);
       if (mn === 'valueOf') return base;
       throw unsupported('SYM_METHOD', mn);
+    }
+    case 'set': {
+      // (prim_set) Set.add / Set.has on a translator-emitted Set. The element
+      // is boxed into an any-pair (boxAny) and handed to the runtime, which
+      // owns the pair pointer (same ownership as __ts_dict_set). add returns
+      // the set (for chaining); has returns a bool and drops the base.
+      if (mn === 'add') {
+        if (e.arguments.length !== 1) throw unsupported('SET_ARITY', 'Set.add takes exactly one argument');
+        const elem = base.ty.elem;
+        setElemTag(elem);
+        const v = genExpr(c, e.arguments[0]);
+        const cv = c.coerce(v, elem);
+        const pair = c.boxAny(cv);
+        c.ins('call @__ts_set_add(' + base.reg + ', ' + pair + ')');
+        c.ins('!' + pair);
+        return { reg: base.reg, ty: base.ty };
+      }
+      if (mn === 'has') {
+        if (e.arguments.length !== 1) throw unsupported('SET_ARITY', 'Set.has takes exactly one argument');
+        const elem = base.ty.elem;
+        setElemTag(elem);
+        const v = genExpr(c, e.arguments[0]);
+        const cv = c.coerce(v, elem);
+        const pair = c.boxAny(cv);
+        const r = c.fresh('r');
+        c.ins(r + ' = call @__ts_set_has(' + base.reg + ', ' + pair + ')');
+        c.ins('!' + pair);
+        c.dropV(base);
+        return { reg: r, ty: BOOL };
+      }
+      throw unsupported('SET_METHOD', 'Set.' + mn + ' (only add/has in this segment)');
     }
     case 'any': throw unsupported('ANY_ESCAPE', 'method call on any (6-7)');
     case 'union': throw unsupported('UNION_METHOD', 'method call on union value');
@@ -16745,6 +16806,21 @@ export function genNew(c, e) {
       return { reg: dateCompose(c, e.arguments, 1), ty: { k: 'date' } };
     }
     if (name === 'Array') return genArrayCtorCall(c, e);
+    if (name === 'Set') {
+      // (prim_set) new Set<T>(): translator-emitted simple Set (no sa_std).
+      // Zero arguments only (the iterable constructor is not in this segment);
+      // the element type must have an any-tag (setElemTag rejects any/union/
+      // opt/dict/date/void loudly). A bare new Set() (no type argument) has
+      // element type any and rejects here.
+      if (e.arguments.length) throw unsupported('SET_CTOR_ARGS', 'new Set() takes no arguments (iterable constructor not in this segment)');
+      const targs = ((e.typeArguments && e.typeArguments.params) || []).map(a => resolveTypeNode(a, c.fc, new Set()));
+      const elem = targs[0] || ANY;
+      setElemTag(elem);
+      G.setEnabled = true;
+      const r = c.fresh('r');
+      c.ins(r + ' = call @__ts_set_new()');
+      return { reg: r, ty: setT(elem) };
+    }
     const ci = findClass(c.fc, name);
     if (ci) {
       const targs = ((e.typeArguments && e.typeArguments.params) || []).map(a => resolveTypeNode(a, c.fc, new Set()));
@@ -17388,6 +17464,178 @@ L_PREPEND:
     !k
     !v
     return
+`;
+
+// A Set is a heap header (alloc 8, +0 = head pointer) over a linked list of
+// nodes (alloc 16: +0 = any-pair pointer, +8 = next pointer). Elements are
+// stored as any-pairs (boxAny: tag at +0, value at +8), so add/has compare by
+// tag + value (numbers by f64 ==, strings by __ts_str_eq, bools by i64 ==,
+// null/undefined by tag alone, other types by pointer identity). add is
+// idempotent (a duplicate is not added twice). Only emitted when the program
+// uses a Set (G.setEnabled) — programs without a Set are byte-identical.
+export const SET_PRELUDE = `
+@__ts_set_new() -> ptr:
+L_ENTRY:
+    d = alloc 8
+    store d+0, 0 as u64
+    return d
+
+@__ts_set_has(s: ptr, pair: ptr) -> i64:
+L_ENTRY:
+    head = load s+0 as ptr
+    r = call @__ts_set_has_from(head, pair)
+    !head
+    !s
+    !pair
+    return r
+
+@__ts_set_has_from(cur: ptr, pair: ptr) -> i64:
+L_ENTRY:
+    isnull = eq cur, 0
+    br isnull -> L_MISS, L_CHK
+L_CHK:
+    !isnull
+    epair = load cur+0 as ptr
+    eq = call @__ts_set_pair_eq(epair, pair)
+    !epair
+    br eq -> L_HIT, L_NEXT
+L_HIT:
+    !eq
+    !cur
+    !pair
+    return 1
+L_NEXT:
+    !eq
+    nxt = load cur+8 as ptr
+    r = call @__ts_set_has_from(nxt, pair)
+    !nxt
+    !cur
+    !pair
+    return r
+L_MISS:
+    !isnull
+    !cur
+    !pair
+    return 0
+
+@__ts_set_add(s: ptr, pair: ptr) -> void:
+L_ENTRY:
+    head = load s+0 as ptr
+    found = call @__ts_set_has_from(head, pair)
+    br found -> L_DUP, L_PREPEND
+L_DUP:
+    !found
+    !head
+    !s
+    !pair
+    return
+L_PREPEND:
+    !found
+    node = alloc 16
+    store node+0, pair as ptr
+    store node+8, head as ptr
+    store s+0, node as ptr
+    !head
+    !s
+    !pair
+    !node
+    return
+
+@__ts_set_pair_eq(a: ptr, b: ptr) -> i64:
+L_ENTRY:
+    ta = load a+0 as i64
+    tb = load b+0 as i64
+    same = eq ta, tb
+    br same -> L_TAGOK, L_NO
+L_NO:
+    !same
+    !ta
+    !tb
+    !a
+    !b
+    return 0
+L_TAGOK:
+    !same
+    isnum = eq ta, 0
+    br isnum -> L_NUM, L_NOTNUM
+L_NUM:
+    !isnum
+    va = load a+8 as f64
+    vb = load b+8 as f64
+    r = eq va, vb
+    !va
+    !vb
+    !ta
+    !tb
+    !a
+    !b
+    return r
+L_NOTNUM:
+    !isnum
+    isstr = eq ta, 1
+    br isstr -> L_STR, L_NOTSTR
+L_STR:
+    !isstr
+    va = load a+8 as ptr
+    vb = load b+8 as ptr
+    r = call @__ts_str_eq(va, vb)
+    !va
+    !vb
+    !ta
+    !tb
+    !a
+    !b
+    return r
+L_NOTSTR:
+    !isstr
+    isbool = eq ta, 2
+    br isbool -> L_BOOL, L_NOTBOOL
+L_BOOL:
+    !isbool
+    va = load a+8 as i64
+    vb = load b+8 as i64
+    r = eq va, vb
+    !va
+    !vb
+    !ta
+    !tb
+    !a
+    !b
+    return r
+L_NOTBOOL:
+    !isbool
+    isnull = eq ta, 3
+    br isnull -> L_YESNULL, L_CHKUNDEF
+L_YESNULL:
+    !isnull
+    !ta
+    !tb
+    !a
+    !b
+    return 1
+L_CHKUNDEF:
+    !isnull
+    isundef = eq ta, 4
+    br isundef -> L_YESUNDEF, L_PTR
+L_YESUNDEF:
+    !isundef
+    !ta
+    !tb
+    !a
+    !b
+    return 1
+L_PTR:
+    !isundef
+    va = load a+8 as ptr
+    vb = load b+8 as ptr
+    r = eq va, vb
+    !va
+    !vb
+    !ta
+    !tb
+    !a
+    !b
+    return r
 `;
 
 // ---------------- narrowing (typeof / null / discriminant guards) ----------------
@@ -19246,6 +19494,7 @@ export function translate(entryPath) {
   if (!__bridge) throw new Reject('BRIDGE_UNAVAILABLE', 'tssla_bridge.node could not be loaded' + (__bridgeErr ? ': ' + (__bridgeErr.message || __bridgeErr) : '') + ' -- refusing to run without the bridge (no silent fallback to hand-rolled typing)');
   try {
   G.dictEnabled = false; // (objfield) reset before loadFile: resolveTypeNode sets it during collection
+  G.setEnabled = false; // (prim_set) reset before loadFile: resolveTypeNode/genNew set it
   const entryFc = loadFile(path.resolve(entryPath));
   // (hashmap) Forward class references in field annotations read as ANY at
   // registration time (mapper M7); re-resolve them now that every class is
@@ -19283,6 +19532,8 @@ export function translate(entryPath) {
   parts.push(PRELUDE2.trim());
   // (objfield) Dictionary runtime: only when the program uses a dict.
   if (G.dictEnabled) parts.push(DICT_PRELUDE.trim());
+  // (prim_set) Set runtime: only when the program uses a Set.
+  if (G.setEnabled) parts.push(SET_PRELUDE.trim());
   for (const cn of G.consts) parts.push(cn);
   for (const f of G.funcs) parts.push(f.trim());
   parts.push(mainFn.render().trim().replaceAll('__RT_SIZE__', String(total)));
