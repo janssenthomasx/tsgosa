@@ -9862,6 +9862,17 @@ export class Ctx {
     // which boxes it correctly (U02 / ternary with an any member).
     if (val.ty.k === 'any' && t.k === 'union' && !t.opts.some(o => o.k === 'any')) throw unsupported('ANY_ESCAPE', 'any value into union type without an any member (6-7)');
     if (val.ty.k === 'any' && t.k !== 'any' && t.k !== 'union' && t.k !== 'opt') {
+      // (prim_anyesc_fix_a, JEV include_coerce_bool) any -> bool must judge
+      // truthiness on the box tag (truthyTagged), not load the payload raw:
+      // a str box's payload is a Slice pointer (nonzero even for "") and a
+      // NaN payload has nonzero f64 bits, so both would read true.
+      if (t.k === 'bool') {
+        const t1 = truthyTagged(this, val);
+        const out = this.fresh('r');
+        this.ins(out + ' = zext ' + t1 + ' as i64');
+        this.ins('!' + t1);
+        return { reg: out, ty: BOOL };
+      }
       // (hashmap E13) opt targets are excluded: an opt target must go
       // through the opt branch below (which coerces the inner value and
       // wraps it). Without this, unknown -> opt<unknown> loaded the
@@ -11493,13 +11504,28 @@ export function genLogical(c, e) {
     return out;
   }
   // && / ||
-  // (pidx-census) a bare any operand cannot be carried through the union
-  // result slot - coerce(any->union) would load the payload as a pointer
-  // (A16/A17/A26/A27/I04/I05 build trap). Reject; use `as` to narrow the
-  // operand to a concrete type explicitly.
-  if (l.ty.k === 'any' || typeOfExpr(c, e.right).k === 'any') throw unsupported('ANY_ESCAPE', 'logical operator on any (6-7)');
+  // (prim_anyesc_fix_a, form A, JEV reuse_truthyTagged 1.0) an any operand
+  // is allowed when the merged result type is itself any: the result slot
+  // then carries the operand's box pointer and the condition is judged by
+  // the existing truthiness helper (c.truthy -> truthyTagged, dispatch on
+  // the box tag: null/undefined/0/empty-string/NaN falsy, objects truthy).
+  // A union result containing an any member is admitted too (JEV
+  // nested_truthyTagged 0.96): its any member is judged by the nested
+  // dispatch on the inner box tag. When resTy is opt, or a union with a
+  // nested union/opt member, the judgment would still be wrong (opt judges
+  // by present), so keep rejecting loudly there. The old blanket reject
+  // (pidx-census: a bare any operand cannot be carried through the union
+  // result slot, A16/A17/A26/A27/I04/I05 build trap) still applies to
+  // those shapes; use `as` to narrow explicitly.
   const resTy = mergeTypes(typeOfExpr(c, e.left), typeOfExpr(c, e.right));
-  if (resTy.k === 'any') throw unsupported('ANY_ESCAPE', 'logical operator on any (6-7)');
+  // (prim_anyesc_fix_a, JEV nested_truthyTagged 0.96) a union result
+  // containing an any member is admitted when every member is directly
+  // dispatchable by truthyTagged (no nested union/opt members): the any
+  // member's truthiness is judged on its inner box tag by the nested
+  // dispatch above. opt results still reject (judged by present, not
+  // by truthiness).
+  const __anyescUnionOk = resTy.k === 'union' && resTy.opts.some(o => o.k === 'any') && resTy.opts.every(o => o.k !== 'union' && o.k !== 'opt');
+  if ((l.ty.k === 'any' || typeOfExpr(c, e.right).k === 'any') && resTy.k !== 'any' && !__anyescUnionOk) throw unsupported('ANY_ESCAPE', 'logical operator on any (6-7)');
   const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
   let pslot = null;
   if (resTy.k === 'opt') { pslot = c.fresh('s'); c.ins(pslot + ' = stack_alloc 8'); }
@@ -11561,6 +11587,15 @@ export function truthyTagged(c, v) {
       t = c.fresh('r'); c.ins(t + ' = ne ' + pay + ', 0');
     } else if (o.k === 'null' || o.k === 'undef') {
       t = c.constI64(0);
+    } else if (o.k === 'any') {
+      // (prim_anyesc_fix_a, JEV nested_truthyTagged 0.96) a union's any
+      // member carries the inner box pointer as its payload: judge
+      // truthiness on the inner box tag instead of constant 1 (a falsy
+      // any member "", 0, null, NaN would otherwise read truthy).
+      // bitcast to a fresh register so the nested call drops only its own
+      // register; the outer payload register is dropped once at Lend.
+      const inner = c.fresh('r'); c.ins(inner + ' = bitcast ' + pay + ' as ptr');
+      t = truthyTagged(c, { reg: inner, ty: ANY });
     } else {
       t = c.constI64(1);
     }
