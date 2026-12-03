@@ -17022,6 +17022,18 @@ export function genArrayLiteral(c, e, hintTy) {
     e.elements.forEach((el, i) => {
       if (!el) throw unsupported('SPARSE_ARRAY', 'array hole');
       if (el.type === 'SpreadElement') throw unsupported('SPREAD', 'spread in array literal');
+      // (prim_union_arr) An empty array literal element has no slots, so
+      // its element type is unobservable: build it directly at the declared
+      // tuple element type instead of coercing arr<any> to arr<T> (which
+      // coerce's arr->arr ANY guard, 'array element type changes across any
+      // boundary', would reject). Non-empty elements are unchanged.
+      if (el.type === 'ArrayExpression' && el.elements.length === 0 && staticTy.elems[i] && staticTy.elems[i].k === 'arr') {
+        const v0 = genArrayLiteral(c, el, staticTy.elems[i]);
+        c.ins('store ' + blk + '+' + (i * 8) + ', ' + v0.reg + ' as ' + saTy(staticTy.elems[i]));
+        c.ins('!' + v0.reg);
+        if (v0.present) c.ins('!' + v0.present);
+        return;
+      }
       let v = genExpr(c, el);
       v = c.coerce(v, staticTy.elems[i] || ANY);
       c.ins('store ' + blk + '+' + (i * 8) + ', ' + v.reg + ' as ' + saTy(staticTy.elems[i] || ANY));
@@ -17910,6 +17922,20 @@ export function genReturn(c, st) {
   if (st.argument && st.argument.type === 'ArrayExpression' && c.retTy.k === 'arr') {
     const st2 = typeOfExpr(c, st.argument);
     if (st2.k === 'arr' && st2.elem.k === 'any') { genReturnValue(c, genArrayLiteral(c, st.argument, c.retTy)); return; }
+  }
+  // (prim_union_arr) Same rule for a declared TUPLE return type: a returned
+  // array literal whose inferred element type is a union containing an
+  // arr<any> member (e.g. prim's early `return [[], 0]` — the inner [] is
+  // arr<any>, so the literal infers as arr<union[arr<any>, num]>) would
+  // otherwise be coerced arr->tup and rejected by DR4's known-member check
+  // (known arr<any> vs target arr<T>), even though the TUP branch coerces
+  // each element directly to its declared type. Pass the declared tuple as
+  // the hint so no union is formed. Only fires when the inferred element
+  // type is any or a union containing an arr<any> member; all other
+  // return literals keep the existing path.
+  if (st.argument && st.argument.type === 'ArrayExpression' && c.retTy.k === 'tup') {
+    const st2 = typeOfExpr(c, st.argument);
+    if (st2.k === 'arr' && (st2.elem.k === 'any' || (st2.elem.k === 'union' && st2.elem.opts.some(o => o.k === 'arr' && o.elem.k === 'any')))) { genReturnValue(c, genArrayLiteral(c, st.argument, c.retTy)); return; }
   }
   genReturnValue(c, st.argument ? genExpr(c, st.argument) : null);
 }
