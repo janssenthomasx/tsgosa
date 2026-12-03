@@ -326,6 +326,32 @@ function substTypeR(t, map, seen) {
     default: return t;
   }
 }
+// (tp) Does a (substituted) type mention an uninstantiated type parameter?
+// Used by buildFunction: a param default that is a closure over tp cannot be
+// built generically (its body would fail, e.g. `<` on tp/tp in the MinHeap
+// default compare), so the default branch emits a runtime panic (77053)
+// instead of translating the default. The ctor still builds; call sites
+// passing an explicit argument never enter the branch.
+export function mentionsTp(t, seen) {
+  if (!t) return false;
+  if (t.k === 'tp') return true;
+  if (typeof t === 'object') {
+    seen = seen || new Set();
+    if (seen.has(t)) return false;
+    seen.add(t);
+  }
+  switch (t.k) {
+    case 'arr': return mentionsTp(t.elem, seen);
+    case 'tup': return t.elems.some(e => mentionsTp(e, seen));
+    case 'obj': return t.fields.some(f => mentionsTp(f.ty, seen));
+    case 'fn': return t.params.some(p => mentionsTp(p.ty, seen)) || mentionsTp(t.ret, seen);
+    case 'union': return t.opts.some(o => mentionsTp(o, seen));
+    case 'opt': return mentionsTp(t.inner, seen);
+    case 'dict': case 'set': return mentionsTp(t.elem, seen);
+    case 'cls': return (t.targs || []).some(x => mentionsTp(x, seen));
+    default: return false;
+  }
+}
 // offset of field i in an obj/cls layout (all slots 8 bytes; opt fields 16)
 export function fieldOffset(fields, idx) {
   let off = 0;
@@ -19087,9 +19113,20 @@ export function buildFunction(job) {
       const Ld = c.newLabel('DEF'), Le = c.newLabel('DEFE'), LeT = c.newLabel('DEFET');
       c.fn.br(isU, Ld, LeT);
       c.fn.block(Ld);
-      const dv = genExpr(c, p.def);
-      c.storeVar(info, dv);
-      c.fn.jmp(Le);
+      // (tp) A default closure over an uninstantiated type parameter cannot
+      // be built generically (its body would fail, e.g. `<` on tp/tp in the
+      // MinHeap default compare). Emit a runtime panic instead; the ctor
+      // still builds, and call sites passing an explicit argument never
+      // enter this branch. Per-tenv ctor building means a concrete
+      // instantiation (T=number) still builds its default normally.
+      const defIsClosure = p.def.type === 'ArrowFunctionExpression' || p.def.type === 'FunctionExpression';
+      if (defIsClosure && mentionsTp(p.ty)) {
+        c.ins('panic(77053)');
+      } else {
+        const dv = genExpr(c, p.def);
+        c.storeVar(info, dv);
+        c.fn.jmp(Le);
+      }
       c.fn.block(LeT);
       c.fn.jmp(Le);
       c.fn.block(Le);
