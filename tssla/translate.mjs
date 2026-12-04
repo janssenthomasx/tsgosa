@@ -12855,7 +12855,18 @@ export function callVt(c, base, ci, lay, key, argNodes, tenv) {
   // E5 fallback above. Concrete bindings always win over the default.
   const slot = lay.vtIndex.get(key);
   const entry = lay.vt[slot];
-  const info = ensureMethod(entry.md.owner ? findClass(c.fc, entry.md.owner) || ci : ci, entry.md, tenv);
+  const ownerCi = entry.md.owner ? findClass(c.fc, entry.md.owner) || ci : ci;
+  // (super-literal, remap) The tenv so far is in the RECEIVER class
+  // parameter space, but ensureMethod builds the method for its OWNER
+  // class: when the owner is an ancestor whose parameters are remapped by
+  // the extends clause (Sub<S> extends Base<S, number>), map the tenv
+  // through the chain into the owner space. Without this the owner params
+  // fall back to `any` and the method is built with ptr params while a
+  // closure it calls was built concretely (f64) -- the program then
+  // misreads silently instead of rejecting loudly. The vtable build
+  // applies the same mapping, so both land on the same method job (E10).
+  tenv = mapChainTenv(ci, ownerCi, tenv);
+  const info = ensureMethod(ownerCi, entry.md, tenv);
   const vtp = c.fresh('r');
   c.ins(vtp + ' = load ' + base.reg + '+0 as ptr');
   const fv = c.fresh('r');
@@ -12951,6 +12962,82 @@ export function printValue(c, v, err) {
     default: throw unsupported('PRINT_OBJECT', 'console.log of ' + v.ty.k + ' (JS inspect format not in batch 1)');
   }
 }
+// (super-literal, subst_super_arg_hint) Map a base class type parameters
+// through the derived class extends clause, resolved in the derived
+// class scope: for `class Sub<S> extends Base<S, number>`, Base<T, U>
+// maps to {T: S, U: number}. The caller substitutes the current
+// instantiation (c.typeEnv) on top via superTenv. Returns {} when the
+// extends clause carries no type arguments, preserving the old behaviour
+// (the base params stay uninstantiated, as elsewhere).
+export function extendsTenv(derivedCi, baseCi) {
+  if (!derivedCi || !derivedCi.node || !baseCi || !baseCi.typeParams) return {};
+  // oxc names the heritage type args superTypeArguments (Babel calls the
+  // same slot superTypeParameters); accept either.
+  const stp = derivedCi.node.superTypeArguments || derivedCi.node.superTypeParameters;
+  const args = (stp && stp.params) || [];
+  if (!args.length) return {};
+  const tps = new Set(derivedCi.typeParams || []);
+  const tenv = {};
+  for (let i = 0; i < args.length; i++) {
+    const bp = baseCi.typeParams[i];
+    if (!bp) continue;
+    let ty;
+    try {
+      ty = resolveTypeNode(args[i], derivedCi.fc, tps);
+    } catch (e) {
+      // An unresolvable extends argument leaves that parameter unmapped:
+      // the hint stays tp-mentioning and the call rejects loudly later,
+      // exactly as before this change.
+      continue;
+    }
+    tenv[bp] = ty;
+  }
+  return tenv;
+}
+export function superTenv(c, derivedCi, baseCi) {
+  const tenv = extendsTenv(derivedCi, baseCi);
+  if (!Object.keys(tenv).length) return tenv;
+  if (!c || !c.typeEnv || !Object.keys(c.typeEnv).length) return tenv;
+  const out = {};
+  for (const k of Object.keys(tenv)) out[k] = substType(tenv[k], c.typeEnv);
+  return out;
+}
+// Map a type environment from a derived class parameter space into a base
+// class parameter space through one extends clause, given the derived
+// instantiation: for `class Sub<S> extends Base<S, number>` and a derived
+// tenv {S: number}, yields {T: number, U: number} for Base<T, U>. Returns
+// {} when the clause carries no type arguments.
+export function mapTenvThroughExtends(derivedCi, baseCi, derivedTenv) {
+  const ext = extendsTenv(derivedCi, baseCi);
+  if (!Object.keys(ext).length) return {};
+  const out = {};
+  for (const k of Object.keys(ext)) out[k] = substType(ext[k], derivedTenv || {});
+  return out;
+}
+// Map a type environment from a derived class parameter space into an
+// ancestor parameter space, walking the extends chain one step at a time.
+// Returns the input unchanged when the owner is the class itself, the
+// chain cannot be walked, a step carries no type arguments, or the result
+// is not fully concrete (a partially-mapped tenv would leave a type
+// parameter naming the wrong scope): in those cases the old behaviour --
+// the owner params default to `any` inside ensureMethod -- is preserved.
+export function mapChainTenv(derivedCi, ownerCi, tenv) {
+  if (!derivedCi || !ownerCi || derivedCi.name === ownerCi.name) return tenv || {};
+  let cur = derivedCi;
+  let env = { ...(tenv || {}) };
+  for (let guard = 0; guard < 32 && cur && cur.name !== ownerCi.name; guard++) {
+    if (!cur.superName) return tenv || {};
+    const parent = findClass(cur.fc, cur.superName);
+    if (!parent) return tenv || {};
+    const next = mapTenvThroughExtends(cur, parent, env);
+    if (!Object.keys(next).length) return tenv || {};
+    env = next;
+    cur = parent;
+  }
+  if (!cur || cur.name !== ownerCi.name) return tenv || {};
+  if (Object.keys(env).some(function (k) { return mentionsTp(env[k]); })) return tenv || {};
+  return env;
+}
 export function genCall(c, e) {
   // spread arguments are handled inside evalArgs (batch 2)
   const callee = e.callee;
@@ -12958,8 +13045,23 @@ export function genCall(c, e) {
     // super(...) inside a constructor: call base ctor with current this
     if (!c.clsName || !c.superName) throw unsupported('SUPER_CALL', 'super() outside derived constructor');
     const baseCi = findClass(c.fc, c.superName);
-    const info = ensureCtor(baseCi, {});
-    const ea = evalArgs(c, ctorFnTy(baseCi, c), e.arguments);
+    // (super-literal, subst_super_arg_hint) Substitute the base ctor fn
+    // type through the extends-clause mapping under the current
+    // instantiation before evalArgs, so a closure literal in a super()
+    // argument is built under the instantiated hint -- the same pattern as
+    // the A-form default-param branch and the `new` path substFnTy. The
+    // Super branch was the only call site passing the base ctor raw
+    // (tp-mentioning) fn type as the hint; binaryOp is untouched.
+    // The base ctor job is built for the same instantiation: its sa params
+    // must match the concretely-built arguments (a number seed is f64,
+    // while the generic job would declare it ptr). A mapping that only
+    // re-states type parameters is no instantiation: keep the shared
+    // generic base ctor job instead of minting a tp-keyed one.
+    const derivedCi = findClass(c.fc, c.clsName);
+    const baseTenv = superTenv(c, derivedCi, baseCi);
+    const instantiated = Object.keys(baseTenv).some(function (k) { return !mentionsTp(baseTenv[k]); });
+    const info = ensureCtor(baseCi, instantiated ? baseTenv : {});
+    const ea = evalArgs(c, substFnTy(ctorFnTy(baseCi, c), baseTenv), e.arguments);
     emitCall(c, '@' + info.saName, null, '0', 'self', ea, VOID);
     return { reg: null, ty: VOID };
   }
@@ -19448,7 +19550,12 @@ export function genMain(entryFc) {
         return;
       }
       const ownerCi = findClass(ci.fc, md.owner) || ci;
-      const info = ensureMethod(ownerCi, md, inst.tenv);
+      // (super-literal, remap) Same owner-space mapping as callVt: the
+      // instance tenv is in the receiver class parameter space; the vtable
+      // slot must hold the method built for the OWNER instantiation, or
+      // the call_indirect signature (from callVt) disagrees with the
+      // callee. See mapChainTenv.
+      const info = ensureMethod(ownerCi, md, mapChainTenv(ci, ownerCi, inst.tenv));
       let fv = closureValue(mc, info, null);
       // TC39 decorators: applied bottom-up (reverse source order)
       const decs = md.decorators || [];
