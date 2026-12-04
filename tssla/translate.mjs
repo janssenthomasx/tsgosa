@@ -19222,8 +19222,10 @@ export function genCtorPrologue(c, ci, job) {
   const firstIsSuper = bodyStmts.length && bodyStmts[0].type === 'ExpressionStatement' &&
     bodyStmts[0].expression.type === 'CallExpression' && bodyStmts[0].expression.callee.type === 'Super';
   c.ctorFieldInit = () => {
-    // param properties first (they are assigned right after super)
-    for (const f of lay.fields) {
+    // param properties first (they are assigned right after super);
+    // only this class's own param props: an inherited param prop's name
+    // is not a param of this ctor, and must not be re-stored here.
+    for (const f of ci.ownFields) {
       if (!f.paramProp) continue;
       const pv = c.lookup(f.paramName);
       if (pv) {
@@ -19231,18 +19233,20 @@ export function genCtorPrologue(c, ci, job) {
         storeFieldRaw(c, 'self', lay.fields, f, v);
       }
     }
-    for (const chainCi of lay.chain) {
-      for (const f of chainCi.ownFields) {
-        if (f.paramProp || f.declare) continue;
-        const idx = lay.fields.indexOf(f);
-        void idx;
-        if (f.init) {
-          const v = genExpr(c, f.init);
-          storeFieldRaw(c, 'self', lay.fields, f, v);
-        } else {
-          const z = zeroValue(c, f.ty);
-          if (z) storeFieldRaw(c, 'self', lay.fields, f, z);
-        }
+    // (vextends, init_own_fields_only) Initialize only this class's own
+    // fields. Inherited fields are initialized by the base ctor (which runs
+    // first, via super()); re-initializing them here would clobber the
+    // values the base ctor just stored (e.g. a closure assigned in the
+    // base ctor body is cleared back to 0, and a later this.<field> read
+    // segfaults on the null closure).
+    for (const f of ci.ownFields) {
+      if (f.paramProp || f.declare) continue;
+      if (f.init) {
+        const v = genExpr(c, f.init);
+        storeFieldRaw(c, 'self', lay.fields, f, v);
+      } else {
+        const z = zeroValue(c, f.ty);
+        if (z) storeFieldRaw(c, 'self', lay.fields, f, z);
       }
     }
   };
