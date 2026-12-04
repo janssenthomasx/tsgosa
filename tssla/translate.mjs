@@ -13156,7 +13156,23 @@ export function genCall(c, e) {
   throw unsupported('CALL_TARGET', 'calling a ' + v.ty.k + ' value');
 }
 export function ctorFnTy(ci, c) {
-  if (!ci.ctor || !ci.ctor.node.value) return fnT([], VOID);
+  if (!ci.ctor || !ci.ctor.node.value) {
+    // (no-ctor, synth_implicit_ctor_from_base) A ctor-less derived class
+    // has an implicit ctor identical to the base ctor (TS semantics:
+    // constructor(...args: ConstructorParameters<typeof Base>) {
+    // super(...args); }): return the base ctor fn type mapped through the
+    // extends clause into this class scope. The caller substitutes the
+    // current instantiation on top (new point / buildFunction), so the
+    // mapping here must NOT substitute any instantiation. Recurses when
+    // the base also lacks a ctor (each level maps one step).
+    if (!ci.superName) return fnT([], VOID);
+    const baseCi = findClass(ci.fc, ci.superName);
+    if (!baseCi) return fnT([], VOID);
+    const baseFnTy = ctorFnTy(baseCi, c);
+    const ext = extendsTenv(ci, baseCi);
+    if (!Object.keys(ext).length) return baseFnTy;
+    return fnT(baseFnTy.params.map(function (p) { return { ...p, ty: substType(p.ty, ext) }; }), substType(baseFnTy.ret, ext));
+  }
   // (P2-5 remediation, M3) The ctor's param annotations live in the file
   // that DEFINES the class (ci.fc), not in the caller's file: resolving
   // them under the caller's fc converts a cross-file span against the wrong
@@ -19355,8 +19371,28 @@ export function genCtorPrologue(c, ci, job) {
   if (!firstIsSuper) {
     if (ci.superName) {
       const baseCi = findClass(c.fc, ci.superName);
-      const info = ensureCtor(baseCi, {});
-      emitCall(c, '@' + info.saName, null, '0', 'self', { out: [], extra: [] }, VOID);
+      // (no-ctor, synth_implicit_ctor_from_base) An implicit ctor forwards
+      // its bound parameters to super(...args); the base ctor job must be
+      // built for the same instantiation as the forwarded args. An
+      // explicit ctor without a super() call keeps the old zero-arg
+      // implicit super (invalid TS; the build fails loudly as before).
+      const implicit = !ci.ctor || !ci.ctor.node.value;
+      let ea = { out: [], extra: [] };
+      let superFnTy = fnT([], VOID);
+      let baseTenv = {};
+      if (implicit) {
+        superFnTy = substFnTy(ctorFnTy(ci, { fc: ci.fc }), c.typeEnv);
+        for (const p of superFnTy.params) {
+          const pv = c.lookup(p.name);
+          if (!pv) throw unsupported('NO_CTOR_FWD', 'implicit ctor param ' + p.name + ' not bound');
+          const v = c.loadVar(pv);
+          ea.out.push(coerceArg(c, v, p));
+        }
+        const st = superTenv(c, ci, baseCi);
+        if (Object.keys(st).some(function (k) { return !mentionsTp(st[k]); })) baseTenv = st;
+      }
+      const info = ensureCtor(baseCi, baseTenv);
+      emitCall(c, '@' + info.saName, null, '0', 'self', ea, VOID, superFnTy);
     }
     c.ctorFieldInit();
     c.ctorFieldInitDone = true;
