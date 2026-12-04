@@ -13498,7 +13498,22 @@ export function genMemberCall(c, e) {
     if (!lay.vtIndex.has(key)) throw unsupported('SUPER_METHOD', mn);
     const entry = lay.vt[lay.vtIndex.get(key)];
     const ownerCi = findClass(c.fc, entry.md.owner) || baseCi;
-    const info = ensureMethod(ownerCi, entry.md, {});
+    // (super-method, subst_super_method_tenv) Substitute the super
+    // method's tenv through the extends-clause mapping under the current
+    // instantiation, exactly as callVt and the vtable build do (mapChainTenv
+    // into the owner space). The Super branch was the only call site
+    // passing {} to ensureMethod, so the method was built with any params
+    // while its closure/field consumers were built concretely, and the
+    // program misread silently (or crashed, or rejected loudly). The
+    // receiver is self, whose class is c.clsName; its instantiation is
+    // c.typeEnv filtered to the derived class's type params. When no
+    // instantiation is known the mapping is empty and the old behaviour
+    // (owner params default to any) is preserved; a partially-mapped tenv
+    // likewise falls back inside mapChainTenv.
+    const derivedCi = findClass(c.fc, c.clsName);
+    const tenv0 = {};
+    for (const __tp of ((derivedCi && derivedCi.typeParams) || [])) if (c.typeEnv && c.typeEnv[__tp] !== undefined) tenv0[__tp] = c.typeEnv[__tp];
+    const info = ensureMethod(ownerCi, entry.md, mapChainTenv(derivedCi, ownerCi, tenv0));
     const ea = evalArgs(c, info.fnTy, e.arguments);
     const res = emitCall(c, '@' + info.saName, null, '0', 'self', ea, info.fnTy.ret);
     return res || { reg: null, ty: VOID };
