@@ -11077,7 +11077,12 @@ export function mergeHint(node, hintTy, c) {
   const params = own.params.map((p, i) => {
     const hp = hintTy.params[i] || (hintTy.params.length && hintTy.params[hintTy.params.length - 1].rest ? hintTy.params[hintTy.params.length - 1] : null);
     if (!hp) return p;
-    return { ...p, ty: p.ty.k === 'any' ? hp.ty : p.ty, rest: p.rest };
+    // (binop-A) A param whose type mentions an uninstantiated type parameter
+    // cannot be built generically; when the caller supplies a concrete hint
+    // (tp-free, non-any), build the closure body under the hint's type so
+    // the body and the caller's judgment use the same types. A hint that is
+    // itself tp-mentioning or any leaves the own type untouched.
+    return { ...p, ty: (p.ty.k === 'any' || (mentionsTp(p.ty) && !mentionsTp(hp.ty) && hp.ty.k !== 'any')) ? hp.ty : p.ty, rest: p.rest };
   });
   void tps;
   return fnT(params, own.ret && own.ret.k !== 'any' ? own.ret : hintTy.ret);
@@ -13453,7 +13458,8 @@ export function genMemberCall(c, e) {
         const f = lay.fields[fi];
         const fv = c.fresh('r');
         c.ins(fv + ' = load ' + base.reg + '+' + (8 + fieldOffset(lay.fields, fi)) + ' as ptr');
-        const r = callClosureValue(c, { reg: fv, ty: f.ty }, base.reg, e.arguments);
+        // (binop-A) Substitute the receiver type args into the field fn type so the call-site signature matches the substituted closure definition.
+        const r = callClosureValue(c, { reg: fv, ty: substFieldTy(c, ci, base.ty, f) }, base.reg, e.arguments);
         c.ins('!' + fv);
         c.dropV(base);
         return r;
@@ -19157,6 +19163,16 @@ export function buildFunction(job) {
       const defIsClosure = p.def.type === 'ArrowFunctionExpression' || p.def.type === 'FunctionExpression';
       if (defIsClosure && mentionsTp(p.ty)) {
         c.ins('panic(77053)');
+      } else if (defIsClosure) {
+        // (binop-A) Build the default closure under the substituted param
+        // type p.ty, so the closure body is built with the instantiated
+        // types (T=number: `a < b` becomes number/number) instead of the
+        // closure's own tp annotations. mergeHint substitutes tp-mentioning
+        // params with the hint's concrete params; p.ty is concrete here
+        // (the panic branch above fires when it still mentions tp).
+        const dv = genFnValueInternal(c, p.def, p.ty, null);
+        c.storeVar(info, dv);
+        c.fn.jmp(Le);
       } else {
         const dv = genExpr(c, p.def);
         c.storeVar(info, dv);
