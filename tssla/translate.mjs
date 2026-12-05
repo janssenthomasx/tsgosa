@@ -12123,6 +12123,127 @@ export function resolvePushTarget(c, node) {
   }
   return resolveTarget(c, node);
 }
+
+// ---------------- (c5-fix) Runtime dictionary lookup for dynamic keys ----------------
+// A dynamic key on a plain object literal (o[k], o[k] = v) used to reject
+// loudly with OBJ_FIELD 'no field null on object shape' (memberName returns
+// null for computed non-literal keys, and the symId fallback only fires when
+// the key variable's symbol matches a field's symId — which never happens for
+// literal object fields). The trigger is 'key not statically known', not 'key
+// is any': a typed string key rejects the same way (probe d3/d4).
+//
+// The dispatch below compares the runtime key string against the field names
+// (via __ts_str_eq, the same helper the `in` operator's objHasOwn uses) and
+// loads/stores the matching field. A missing key traps loudly (panic 77054);
+// it never silently returns undefined. The key is converted with String()
+// semantics (c.toStr — any keys unbox via anyToStr), so a number key 1 matches
+// field "1", matching JS ToPropertyKey.
+//
+// Scope (documented limits, each keeps the loud OBJ_FIELD reject):
+// - plain data fields only: no opt fields (no present flag to carry), no
+//   getters/setters (no closure to call), and no field type that cannot be
+//   boxed into the result union (union/dict/set/fn/tp).
+// - the read handles mixed field types (result = the union of field types,
+//   each value boxed via coerce); the write handles uniform field types
+//   only (the value is coerced once to the shared field type).
+// - an empty object has no field to dispatch to and keeps rejecting.
+// A dynamic key on a Record still goes through the dict path (genDictGet);
+// this dispatch is for plain objT only.
+function objDynKeyStr(c, prop) {
+  const kv = genExpr(c, prop);
+  if (kv.ty.k === 'str' || (kv.ty.k === 'lit' && kv.ty.base && kv.ty.base.k === 'str')) return kv;
+  return c.toStr(kv);
+}
+function objDynFieldsGuard(bt, mn) {
+  const fields = bt.fields;
+  if (!fields.length) throw unsupported('OBJ_FIELD', 'no field ' + mn + ' on object shape');
+  for (const f of fields) {
+    if (fieldIsOpt(f) || f.kind === 'get' || f.kind === 'set') throw unsupported('OBJ_FIELD', 'no field ' + mn + ' on object shape');
+    const fk = f.ty.k === 'lit' ? f.ty.base.k : f.ty.k;
+    if (fk === 'union' || fk === 'dict' || fk === 'set' || fk === 'fn' || fk === 'tp') throw unsupported('OBJ_FIELD', 'no field ' + mn + ' on object shape');
+  }
+}
+function objDynResultTy(c, bt) {
+  const tys = []; const seen = new Set();
+  for (const f of bt.fields) {
+    let t = f.ty.k === 'lit' ? f.ty.base : f.ty;
+    if (c.typeEnv && Object.keys(c.typeEnv).length) t = substType(t, c.typeEnv);
+    const k = typeKey(t);
+    if (!seen.has(k)) { seen.add(k); tys.push(t); }
+  }
+  return tys.length === 1 ? tys[0] : unionT(tys);
+}
+function objDynRead(c, e, base, bt, dropBase) {
+  objDynFieldsGuard(bt, memberName(e));
+  const kv = objDynKeyStr(c, e.property);
+  const resTy = objDynResultTy(c, bt);
+  const fields = bt.fields;
+  const resSlot = c.fresh('s'); c.ins(resSlot + ' = stack_alloc 8');
+  const Lend = c.newLabel('ODREND');
+  for (let i = 0; i < fields.length; i++) {
+    const f = fields[i];
+    const off = fieldOffset(fields, i);
+    const nm = c.litStr(f.name);
+    const eq = c.fresh('r'); c.ins(eq + ' = call @__ts_str_eq(' + kv.reg + ', ' + nm.reg + ')');
+    c.ins('!' + nm.reg);
+    const Lhit = c.newLabel('ODRHIT');
+    const Lnext = c.newLabel('ODRNEXT');
+    c.fn.br(eq, Lhit, Lnext);
+    c.fn.block(Lhit);
+    let fty = f.ty.k === 'lit' ? f.ty.base : f.ty;
+    if (c.typeEnv && Object.keys(c.typeEnv).length) fty = substType(fty, c.typeEnv);
+    const fv = c.fresh('r'); c.ins(fv + ' = load ' + base.reg + '+' + off + ' as ' + saTy(fty));
+    let outReg = fv;
+    if (resTy.k === 'union') { const boxed = c.coerce({ reg: fv, ty: fty }, resTy); outReg = boxed.reg; }
+    c.ins('store ' + resSlot + '+0, ' + outReg + ' as ' + saTy(resTy));
+    c.ins('!' + outReg);
+    c.fn.jmp(Lend);
+    c.fn.block(Lnext);
+  }
+  c.ins('!' + kv.reg);
+  if (dropBase) c.dropV(base);
+  c.ins('panic(77054)');
+  c.fn.block(Lend);
+  c.ins('!' + kv.reg);
+  if (dropBase) c.dropV(base);
+  const out = c.fresh('r'); c.ins(out + ' = load ' + resSlot + '+0 as ' + saTy(resTy));
+  return { reg: out, ty: resTy };
+}
+function objDynTarget(c, node, base, bt) {
+  objDynFieldsGuard(bt, memberName(node));
+  const fields = bt.fields;
+  const resTy = objDynResultTy(c, bt);
+  return {
+    ty: resTy, baseReg: base.borrow ? null : base.reg,
+    read: () => objDynRead(c, node, base, bt, false),
+    write: (val) => {
+      if (resTy.k === 'union') throw unsupported('OBJ_FIELD', 'no field ' + memberName(node) + ' on object shape');
+      const cv = c.coerce(val, resTy);
+      const kv = objDynKeyStr(c, node.property);
+      const Lend = c.newLabel('ODWEND');
+      for (let i = 0; i < fields.length; i++) {
+        const f = fields[i];
+        const off = fieldOffset(fields, i);
+        const nm = c.litStr(f.name);
+        const eq = c.fresh('r'); c.ins(eq + ' = call @__ts_str_eq(' + kv.reg + ', ' + nm.reg + ')');
+        c.ins('!' + nm.reg);
+        const Lhit = c.newLabel('ODWHIT');
+        const Lnext = c.newLabel('ODWNEXT');
+        c.fn.br(eq, Lhit, Lnext);
+        c.fn.block(Lhit);
+        c.ins('store ' + base.reg + '+' + off + ', ' + cv.reg + ' as ' + saTy(resTy));
+        c.ins('!' + cv.reg);
+        c.fn.jmp(Lend);
+        c.fn.block(Lnext);
+      }
+      c.ins('!' + cv.reg);
+      c.ins('!' + kv.reg);
+      c.ins('panic(77054)');
+      c.fn.block(Lend);
+      c.ins('!' + kv.reg);
+    },
+  };
+}
 export function memberTarget(c, node, base) {
   // base: owned value of the object expression (kept alive by target closures)
   const mn = memberName(node);
@@ -12181,6 +12302,8 @@ export function memberTarget(c, node, base) {
         },
       };
     }
+    // (c5-fix) Runtime dictionary lookup for a dynamic key on a plain object.
+    if (node.computed) return objDynTarget(c, node, base, bt);
     throw unsupported('OBJ_FIELD', 'no field ' + mn + ' on object shape');
   }
   if (bt.k === 'dict') {
@@ -12634,7 +12757,11 @@ export function memberReadOf(c, e, base) {
         else { const vv = c.lookup(kn); if (vv && vv.symId != null) symId = vv.symId; const cp = c.captures.get(kn); if (cp && cp.symId != null) symId = cp.symId; }
         if (symId != null) fi = bt.fields.findIndex(f => f.symId === symId);
       }
-      if (fi < 0) throw unsupported('OBJ_FIELD', 'no field ' + mn + ' on object shape');
+      if (fi < 0) {
+        // (c5-fix) Runtime dictionary lookup for a dynamic key.
+        if (e.computed) return objDynRead(c, e, base, bt, true);
+        throw unsupported('OBJ_FIELD', 'no field ' + mn + ' on object shape');
+      }
       const f = bt.fields[fi];
       // (recgen) Substitute the current instantiation's typeEnv into the
       // field type: a member read on an objT whose field is a type parameter
