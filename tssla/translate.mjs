@@ -10014,14 +10014,40 @@ export class Ctx {
       return { reg: out, ty: t };
     }
     if (val.ty.k === 'arr' && t.k === 'arr') {
-      // (pidx-census) array slots are laid out per the element type: num[]
-      // stores raw f64, any[] stores tagged-pair pointers. Relabelling one
-      // as the other leaves slots misread - arr[i] loads f64 bits as a
-      // pointer and anyToStr segfaults (p_idx), or loads a pointer as f64
-      // and prints garbage (C05/F04). The translator cannot rebox elements,
-      // so reject when any is involved in the element change. Use `as` to
-      // convert element-by-element explicitly.
-      if (typeKey(val.ty.elem) !== typeKey(t.elem) && (val.ty.elem.k === 'any' || t.elem.k === 'any')) throw unsupported('ANY_ESCAPE', 'array element type changes across any boundary (6-7)');
+      // (c2a-fix, cluster 2 group A) Array slots are laid out per the
+      // element type: num[] stores raw f64, any[] stores tagged-pair
+      // pointers. Relabelling one as the other leaves slots misread - arr[i]
+      // loads f64 bits as a pointer and anyToStr segfaults (p_idx), or loads
+      // a pointer as f64 and prints garbage (C05/F04). So an element change
+      // across any is rebuilt per element instead of relabelled: narrowing
+      // (any[] -> concrete[]) unboxes each element via rebuildArrayElems
+      // (the cluster-1 mechanism); widening (concrete[] -> any[]) boxes each
+      // element via boxArrayElems. Element kinds whose conversion is not
+      // provable reject loudly (6-7) inside those methods.
+      if (typeKey(val.ty.elem) !== typeKey(t.elem) && (val.ty.elem.k === 'any' || t.elem.k === 'any')) {
+        if (val.ty.elem.k === 'any') {
+          // (c2a-fix, crash guard) Narrowing rebuilds ONLY for scalar target
+          // element types (num/str/bool/null/undef). A scalar can never be a
+          // forward-referenced named type, so an any[] source coerced to it
+          // is a genuine any[] (slots are 16-byte boxes) and the unbox is
+          // sound. For a named target element type (cls/obj/arr/tup/enum/
+          // lit/...) the any[] source may be a DEGRADED type: the
+          // forward-reference defect (cluster 2 group B) maps an unresolvable
+          // class name to any, so the value runtime layout is already the
+          // concrete layout (the kruskal return is rebuilt to Edge[] by the
+          // union-boxing site, then re-typed any[] by the degraded tuple
+          // type) and a second rebuild unboxes raw pointers as boxes ->
+          // segfault (oracle 169: m_kruskal/t_annot/t_diag/t_idx3 REJECT ->
+          // CRASH). Until segment 2 fixes the degradation, reject those
+          // shapes loudly (6-7) as before. Widening is unaffected: its
+          // source is a concrete[] (a concrete type is never a degraded any),
+          // so boxArrayElems is sound for all element kinds.
+          const tk = t.elem.k;
+          if (tk === 'num' || tk === 'str' || tk === 'bool' || tk === 'null' || tk === 'undef') return this.rebuildArrayElems(val, t.elem);
+          throw unsupported('ANY_ESCAPE', 'array element type changes across any boundary (6-7)');
+        }
+        return this.boxArrayElems(val, val.ty.elem);
+      }
       return { reg: val.reg, ty: t };
     }
     if (val.ty.k === 'tup' && t.k === 'arr') {
@@ -10146,6 +10172,64 @@ export class Ctx {
     this.ins('!' + i);
     this.ins('!' + src);
     return { reg: out, ty: arrT(elemTy) };
+  }
+  // (c2a-fix, cluster 2 group A) Mirror of rebuildArrayElems: box each
+  // element of a concrete[] array into a fresh any[]-layout array (each slot
+  // a 16-byte [tag, payload] box). The source array's slots hold raw values;
+  // the target type promises box pointers, so a plain relabel would leave
+  // element reads dereferencing f64 bits as pointers (segfault, m-c2-as-wide)
+  // or reading box bytes as f64 (silent misread, m-c2-as-narrow). Only
+  // element kinds whose box is provable are converted (the tag table mirrors
+  // boxAny); the rest reject loudly (6-7) instead of silently misreading.
+  // The source array value is consumed (its register is dropped in the exit
+  // block); the returned value is a fresh array typed arr<any>.
+  boxArrayElems(val, elemTy) {
+    const base = elemTy.k === 'lit' && elemTy.base ? elemTy.base : elemTy;
+    const ek = base.k;
+    const tag = { num: 0, str: 1, bool: 2, null: 3, undef: 4, arr: 5, obj: 6, cls: 6, fn: 7, sym: 8, enum: 0, tup: 5 }[ek];
+    if (tag === undefined) throw unsupported('ANY_ESCAPE', 'box ' + ek + '[] element into any[] without a provable box (6-7)');
+    const isNullish = ek === 'null' || ek === 'undef';
+    const src = val.reg;
+    const len0 = this.fresh('r'); this.ins(len0 + ' = load ' + src + '+0 as u64');
+    const bytes = this.fresh('r'); this.ins(bytes + ' = mul ' + len0 + ', 8');
+    const total = this.fresh('r'); this.ins(total + ' = add ' + bytes + ', 16');
+    const out = this.fresh('r'); this.ins(out + ' = alloc ' + total);
+    this.ins('store ' + out + '+0, ' + len0 + ' as u64');
+    this.ins('store ' + out + '+8, ' + len0 + ' as u64');
+    this.ins('!' + len0); this.ins('!' + bytes); this.ins('!' + total);
+    const iSlot = this.fresh('s'); this.ins(iSlot + ' = stack_alloc 8');
+    const z0 = this.constI64(0); this.ins('store ' + iSlot + '+0, ' + z0 + ' as u64'); this.ins('!' + z0);
+    const Lc = this.newLabel('BXAC'), Lb = this.newLabel('BXAB'), Le = this.newLabel('BXAE');
+    this.fn.jmp(Lc);
+    this.fn.block(Lc);
+    const len = this.fresh('r'); this.ins(len + ' = load ' + src + '+0 as u64');
+    const i = this.fresh('r'); this.ins(i + ' = load ' + iSlot + '+0 as u64');
+    const more = this.fresh('r'); this.ins(more + ' = ult ' + i + ', ' + len);
+    this.ins('!' + len);
+    this.fn.br(more, Lb, Le);
+    this.fn.block(Lb);
+    const off = this.fresh('r'); this.ins(off + ' = mul ' + i + ', 8');
+    const off2 = this.fresh('r'); this.ins(off2 + ' = add ' + off + ', 16');
+    const sp = this.fresh('r'); this.ins(sp + ' = ptr_add ' + src + ', ' + off2);
+    const raw = this.fresh('r'); this.ins(raw + ' = load ' + sp + '+0 as ' + saTy(elemTy));
+    const box = this.fresh('r'); this.ins(box + ' = alloc 16');
+    this.ins('store ' + box + '+0, ' + tag + ' as i64');
+    if (isNullish) this.ins('store ' + box + '+8, 0 as i64');
+    else this.ins('store ' + box + '+8, ' + raw + ' as ' + saTy(elemTy));
+    const dp = this.fresh('r'); this.ins(dp + ' = ptr_add ' + out + ', ' + off2);
+    this.ins('store ' + dp + '+0, ' + box + ' as ptr');
+    const cur = this.fresh('r'); this.ins(cur + ' = load ' + iSlot + '+0 as u64');
+    const nx = this.fresh('r'); this.ins(nx + ' = add ' + cur + ', 1');
+    this.ins('!' + cur);
+    this.ins('store ' + iSlot + '+0, ' + nx + ' as u64');
+    this.ins('!' + nx);
+    this.ins('!' + i); this.ins('!' + off); this.ins('!' + off2); this.ins('!' + sp); this.ins('!' + raw); this.ins('!' + box);
+    this.ins('!' + dp);
+    this.fn.jmp(Lc);
+    this.fn.block(Le);
+    this.ins('!' + i);
+    this.ins('!' + src);
+    return { reg: out, ty: arrT(ANY) };
   }
   coerceObjToDict(val, t) {
     // (objfield) Convert an object literal value (objT) into a dictionary of
@@ -12435,7 +12519,7 @@ export function memberReadOf(c, e, base) {
         c.ins('!' + n);
         return { reg: f, ty: NUM };
       }
-      if (e.computed) { const idx = genExpr(c, e.property); return arrIndexRead(c, base, bt, idx); }
+      if (e.computed) { const idx = genExpr(c, e.property); const out = arrIndexRead(c, base, bt, idx); c.dropV(base); return out; }
       throw unsupported('ARR_MEMBER', mn);
     }
     case 'tup': {
@@ -12447,7 +12531,7 @@ export function memberReadOf(c, e, base) {
         c.dropV(base);
         return { reg: v, ty: bt.elems[i] || ANY };
       }
-      if (e.computed) { const idx = genExpr(c, e.property); return arrIndexRead(c, base, bt, idx); }
+      if (e.computed) { const idx = genExpr(c, e.property); const out = arrIndexRead(c, base, bt, idx); c.dropV(base); return out; }
       if (mn !== null && /^\d+$/.test(mn)) {
         const i = parseInt(mn, 10);
         const v = c.fresh('r');
