@@ -9934,11 +9934,25 @@ export class Ctx {
       let idx = unionOptIndex(t, val.ty);
       if (idx < 0) throw unsupported('UNION_COERCE', 'no union opt for ' + val.ty.k);
       if (idx >= 0) {
+        // (unann-fix, cluster 1 form b) An any[] array boxed as a concrete
+        // array union member would carry boxed elements under a concrete
+        // static type: the later unbox returns the any[]-layout array typed
+        // as the member, and field reads on its elements silently misread
+        // (t_unann2: mst[0].a reads box bytes). Rebuild the array into the
+        // member's layout (unbox each element) so the boxed payload genuinely
+        // matches the member type. Only the any->concrete element change is
+        // rebuilt; the direct arr->arr relabel still rejects loudly via DR4
+        // 6-7 (cluster 2, unchanged).
+        let payload = val;
+        const member = t.opts[idx];
+        if (val.ty.k === 'arr' && member.k === 'arr' && val.ty.elem.k === 'any' && member.elem.k !== 'any') {
+          payload = this.rebuildArrayElems(val, member.elem);
+        }
         const b = this.fresh('r');
         this.ins(b + ' = alloc 16');
         this.ins('store ' + b + '+0, ' + idx + ' as i64');
-        this.ins('store ' + b + '+8, ' + val.reg + ' as ' + saTy(val.ty));
-        this.ins('!' + val.reg);
+        this.ins('store ' + b + '+8, ' + payload.reg + ' as ' + saTy(payload.ty));
+        this.ins('!' + payload.reg);
         return { reg: b, ty: t };
       }
     }
@@ -10070,6 +10084,68 @@ export class Ctx {
       this.ins('!' + val.reg);
     }
     return b;
+  }
+  // (unann-fix, cluster 1 form b) Rebuild an any[] array into a concrete
+  // element layout: allocate a fresh array of the target elem type and copy
+  // each element unboxed from its 16-byte box ([tag, payload]) into a raw
+  // slot. The source array's slots hold box pointers (any[] layout); the
+  // target type promises raw values, so a plain relabel would leave field
+  // reads misreading box bytes (t_unann2). Only the any->concrete element
+  // change is rebuilt; element kinds whose unbox is not provable
+  // (union/opt/tup/fn/...) reject loudly (6-7) instead of silently
+  // misreading. The source array value is consumed (its register is dropped
+  // in the exit block); the returned value is a fresh array typed arr<elemTy>.
+  rebuildArrayElems(val, elemTy) {
+    const ek = elemTy.k;
+    const isNum = ek === 'num' || ek === 'enum' || (ek === 'lit' && elemTy.base && elemTy.base.k === 'num');
+    const isPtr = ek === 'cls' || ek === 'arr' || ek === 'str' || ek === 'obj';
+    const isBool = ek === 'bool';
+    const isNullish = ek === 'null' || ek === 'undef';
+    if (!isNum && !isPtr && !isBool && !isNullish) throw unsupported('ANY_ESCAPE', 'rebuild any[] element into ' + ek + ' without a provable unbox (6-7)');
+    const src = val.reg;
+    const len0 = this.fresh('r'); this.ins(len0 + ' = load ' + src + '+0 as u64');
+    const bytes = this.fresh('r'); this.ins(bytes + ' = mul ' + len0 + ', 8');
+    const total = this.fresh('r'); this.ins(total + ' = add ' + bytes + ', 16');
+    const out = this.fresh('r'); this.ins(out + ' = alloc ' + total);
+    this.ins('store ' + out + '+0, ' + len0 + ' as u64');
+    this.ins('store ' + out + '+8, ' + len0 + ' as u64');
+    this.ins('!' + len0); this.ins('!' + bytes); this.ins('!' + total);
+    const iSlot = this.fresh('s'); this.ins(iSlot + ' = stack_alloc 8');
+    const z0 = this.constI64(0); this.ins('store ' + iSlot + '+0, ' + z0 + ' as u64'); this.ins('!' + z0);
+    const Lc = this.newLabel('RBC'), Lb = this.newLabel('RBB'), Le = this.newLabel('RBE');
+    this.fn.jmp(Lc);
+    this.fn.block(Lc);
+    const len = this.fresh('r'); this.ins(len + ' = load ' + src + '+0 as u64');
+    const i = this.fresh('r'); this.ins(i + ' = load ' + iSlot + '+0 as u64');
+    const more = this.fresh('r'); this.ins(more + ' = ult ' + i + ', ' + len);
+    this.ins('!' + len);
+    this.fn.br(more, Lb, Le);
+    this.fn.block(Lb);
+    const off = this.fresh('r'); this.ins(off + ' = mul ' + i + ', 8');
+    const off2 = this.fresh('r'); this.ins(off2 + ' = add ' + off + ', 16');
+    const sp = this.fresh('r'); this.ins(sp + ' = ptr_add ' + src + ', ' + off2);
+    const box = this.fresh('r'); this.ins(box + ' = load ' + sp + '+0 as ptr');
+    const pay = this.fresh('r'); this.ins(pay + ' = load ' + box + '+8 as i64');
+    let conv;
+    if (isNum) { conv = this.fresh('r'); this.ins(conv + ' = bitcast ' + pay + ' as f64'); }
+    else if (isBool) { conv = pay; }
+    else if (isNullish) { conv = this.constI64(0); }
+    else { conv = this.fresh('r'); this.ins(conv + ' = bitcast ' + pay + ' as ptr'); }
+    const dp = this.fresh('r'); this.ins(dp + ' = ptr_add ' + out + ', ' + off2);
+    this.ins('store ' + dp + '+0, ' + conv + ' as ' + saTy(elemTy));
+    const cur = this.fresh('r'); this.ins(cur + ' = load ' + iSlot + '+0 as u64');
+    const nx = this.fresh('r'); this.ins(nx + ' = add ' + cur + ', 1');
+    this.ins('!' + cur);
+    this.ins('store ' + iSlot + '+0, ' + nx + ' as u64');
+    this.ins('!' + nx);
+    this.ins('!' + i); this.ins('!' + off); this.ins('!' + off2); this.ins('!' + sp); this.ins('!' + box); this.ins('!' + pay);
+    if (conv !== pay) this.ins('!' + conv);
+    this.ins('!' + dp);
+    this.fn.jmp(Lc);
+    this.fn.block(Le);
+    this.ins('!' + i);
+    this.ins('!' + src);
+    return { reg: out, ty: arrT(elemTy) };
   }
   coerceObjToDict(val, t) {
     // (objfield) Convert an object literal value (objT) into a dictionary of
