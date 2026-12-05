@@ -11986,7 +11986,7 @@ export function genUnary(c, e) {
       // build trap). Reject; use a scalar `as` to narrow to number explicitly.
       if (v.ty.k === 'any') throw unsupported('ANY_ESCAPE', 'unary ~ on any (6-7)');
       const a = c.fresh('r'); c.ins(a + ' = fptosi ' + v.reg + ' as i64'); c.ins('!' + v.reg);
-      const n = c.fresh('r'); c.ins(n + ' = not ' + a); c.ins('!' + a);
+      const n = c.fresh('r'); c.ins(n + ' = xor ' + a + ', -1'); c.ins('!' + a);
       const out = c.fresh('r'); c.ins(out + ' = sitofp ' + n + ' as f64'); c.ins('!' + n);
       return { reg: out, ty: NUM };
     }
