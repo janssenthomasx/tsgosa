@@ -1202,6 +1202,60 @@ export function reResolveClassFieldTypes() {
     }
   }
 }
+// (c2b) Forward class references in function signatures read as ANY at
+// registration time (mapper M7a: isClass is false while the class is
+// unregistered) and registerFunction caches that temporary ANY in the sig
+// forever -- while every later bridge query returns the nominal clsT once
+// the class registers. The stale ANY then trips 6-7 whenever a call's
+// return value feeds a typed context (kruskal's `const mst: Edge[] =
+// res[0]`, res[0] typed arr<any> instead of the declared Edge[]).
+// Re-resolve each registered signature's params/return from its stored
+// annotation nodes once, after all files are collected (every class
+// registered), before any codegen reads the cached sigs. Direct analogue
+// of reResolveClassFieldTypes (hashmap). The whole sig is re-resolved
+// (params AND return) so the call-site type and the callee-job type
+// agree (typeOfCall and genCall both read the registered sig via
+// fnTypeOfFd/ensureDeclFunction; a return-only fix would leave them
+// mixed, which the M8 comment warns makes the closure body's return
+// coerce reject with a different code). A signature whose re-resolve
+// throws keeps its old type.
+export function reResolveFunctionSigs() {
+  for (const fc of G.files.values()) {
+    for (const fd of fc.functions.values()) {
+      const tps = new Set(fd.typeParams || []);
+      for (const sig of fd.sigs) {
+        try {
+          if (sig.node.returnType) sig.retTy = resolveTypeNode(sig.node.returnType.typeAnnotation, fc, tps);
+          sig.params = (sig.node.params || []).map(p => paramFromNode(p, fc, tps)).filter(Boolean);
+        } catch (e) { /* keep registration-time sig */ }
+      }
+    }
+  }
+}
+// (c2b) The rtVar type for an unannotated top-level const whose initializer
+// is not an arrow is derived by typeOfExpr at collection time (collectRtVars)
+// -- for a call result that type comes from the REGISTERED signature
+// (typeOfCall, M8), i.e. the stale registration-time ANY. reResolveFunctionSigs
+// fixes the sig, but the cached rtVar type still carries the stale ANY, and
+// the coerce at the variable's use site (e.g. `const mst: Foo[] = res[0]`,
+// res[0] typed arr<any>) still trips 6-7 -- the first-round sig-only fix
+// failed pass-after exactly this way. Re-derive those rtVar types now that
+// the sigs are fresh. Annotated rtVars keep their declared type (resolved
+// correctly through imports); arrow rtVars are already fresh via fnTypeOfNode
+// (M1); forced (destructured-leaf) rtVars are left alone -- their parent
+// init is not recorded, so they cannot be re-derived here. Re-derivation
+// runs in G.rtVars insertion order (source order, imports first), so a var
+// that reads an earlier var sees the refreshed type. A re-derive that throws
+// keeps the collection-time type.
+export function reResolveRtVarTypes() {
+  for (const rv of G.rtVars.values()) {
+    if (rv.src !== 'expr' || !rv.initNode) continue;
+    try {
+      const probe = new Ctx(rv.fc, { fn: new Fn('__probe', [], 'void'), retTy: VOID });
+      rv.ty = typeOfExpr(probe, rv.initNode);
+    } catch (e) { /* keep collection-time type */ }
+  }
+}
 // full field list (base first) + vtable layout for a class
 export function classLayout(ci) {
   if (ci._layout) return ci._layout;
@@ -19627,7 +19681,14 @@ export function collectRtVars(fc) {
         ty = fnTypeOfNode(initNode, probe);
       } else ty = typeOfExpr(probe, initNode);
     }
-    G.rtVars.set(key, { key, ty, initNode, fc, name, ambient: !!ambient });
+    // (c2b) Record how this rtVar's type was derived, so the post-pass
+    // can re-derive exactly the ones that came from a (possibly stale)
+    // registered signature: 'expr' = unannotated, non-arrow init typed by
+    // typeOfExpr (e.g. a call result -- typeOfCall reads the registered
+    // sig, M8); 'annotation' = declared type; 'arrow' = fresh fnTypeOfNode
+    // (M1); 'forced' = destructured leaf, type forced by the parent init.
+    const src = forcedTy ? 'forced' : (idNode && idNode.typeAnnotation ? 'annotation' : (initNode && (initNode.type === 'ArrowFunctionExpression' || initNode.type === 'FunctionExpression') ? 'arrow' : 'expr'));
+    G.rtVars.set(key, { key, ty, initNode, fc, name, ambient: !!ambient, src });
     rtSlot(key);
     if (ty.k === 'opt') rtSlot(key + '#p');
   };
@@ -19936,6 +19997,12 @@ export function translate(entryPath) {
   // registration time (mapper M7); re-resolve them now that every class is
   // registered, before any codegen reads the cached field types.
   reResolveClassFieldTypes();
+  // (c2b) Same disease as the field annotations above, for function
+  // signatures: re-resolve them now that every class is registered.
+  reResolveFunctionSigs();
+  // (c2b) The cached rtVar types for call results were derived from the
+  // stale sigs at collection time; re-derive them now that the sigs are fresh.
+  reResolveRtVarTypes();
   // batch 2: the exception machinery is emitted only when some loaded file
   // can throw — programs without throws keep byte-identical batch-1 output.
   G.excEnabled = false;
