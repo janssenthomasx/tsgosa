@@ -15,8 +15,12 @@
 //   6-4  classes = contract/vtable direct translation
 //   6-5  string = Utf8 (UTF-16 divergences recorded in DIVERGENCES)
 //   6-6  arrays/objects = header-len layout
-//   6-7  any/unknown = default reject + explicit gate (`as` assertion is
-//        the gate; bare operations on any/unknown -> UNSUPPORTED_ANY_ESCAPE)
+//   6-7  any/unknown = default reject + explicit gate (a scalar /
+//        single-element `as` assertion is the gate; bare operations on
+//        any/unknown -> UNSUPPORTED_ANY_ESCAPE). A whole-array `as`
+//        across an any boundary is NOT a relabel: it is rebuilt per
+//        element (narrowing) or boxed per element (widening), and rejects
+//        loudly when the element conversion is not provable (xc-fix).
 //   6-8  decorators = TC39 only (legacy -> loud reject)
 // Parser: oxc (main-session decision). Output: SA text (sapy precedent).
 import { createRequire } from 'node:module';
@@ -11082,6 +11086,18 @@ export function genExpr(c, e) {
       let v = genExpr(c, e.expression);
       if (target.k === 'any') return c.coerce(v, ANY);
       if (v.ty.k === 'any') return c.coerce(v, target); // the explicit unsafe gate (6-7)
+      // (xc-fix, DEF-TSA-ARRAY-AS-SILENT) A whole-array `as` across an
+      // any boundary is NOT a relabel: num[] stores raw f64 slots while
+      // any[] stores 16-byte box pointers, so relabelling misreads
+      // (narrowing: box bytes as f64, silent 0.0) or segfaults
+      // (widening: f64 bits as pointers). Route it through coerce's
+      // direct arr->arr branch (Segments A/B): narrowing rebuilds per
+      // element via rebuildArrayElems, widening boxes per element via
+      // boxArrayElems; element kinds whose conversion is not provable
+      // reject loudly (6-7) there -- the provability boundary is tight
+      // by ruling (boundary cases count as unprovable). Same-type,
+      // literal and scalar `as` fall through to the relabel below.
+      if (v.ty.k === 'arr' && target.k === 'arr' && typeKey(v.ty.elem) !== typeKey(target.elem) && (v.ty.elem.k === 'any' || target.elem.k === 'any')) return c.coerce(v, target);
       return { reg: v.reg, ty: target, present: v.present, borrow: v.borrow };
     }
     case 'TSSatisfiesExpression': {
@@ -11735,7 +11751,8 @@ export function genLogical(c, e) {
   // by present), so keep rejecting loudly there. The old blanket reject
   // (pidx-census: a bare any operand cannot be carried through the union
   // result slot, A16/A17/A26/A27/I04/I05 build trap) still applies to
-  // those shapes; use `as` to narrow explicitly.
+  // those shapes; use a scalar / single-element `as` to narrow explicitly
+  // (a whole-array `as` across any is rebuilt per element or rejected, not a bare relabel -- xc-fix).
   const resTy = mergeTypes(typeOfExpr(c, e.left), typeOfExpr(c, e.right));
   // (prim_anyesc_fix_a, JEV nested_truthyTagged 0.96) a union result
   // containing an any member is admitted when every member is directly
@@ -11966,7 +11983,7 @@ export function genUnary(c, e) {
     }
     case '~': {
       // (pidx-census) fptosi on a tagged-pair pointer is meaningless (B04
-      // build trap). Reject; use `as` to narrow to number explicitly.
+      // build trap). Reject; use a scalar `as` to narrow to number explicitly.
       if (v.ty.k === 'any') throw unsupported('ANY_ESCAPE', 'unary ~ on any (6-7)');
       const a = c.fresh('r'); c.ins(a + ' = fptosi ' + v.reg + ' as i64'); c.ins('!' + v.reg);
       const n = c.fresh('r'); c.ins(n + ' = not ' + a); c.ins('!' + a);
@@ -12343,7 +12360,7 @@ export function genUpdate(c, e) {
   const cur = t.read();
   // (pidx-census) ++/-- does fadd/fsub on the register; on a tagged-pair
   // pointer (any) or a union box that is meaningless (F08 build trap).
-  // Reject; use `as` to narrow to number explicitly.
+  // Reject; use a scalar `as` to narrow to number explicitly.
   if (cur.ty.k === 'any' || cur.ty.k === 'union') throw unsupported('ANY_ESCAPE', 'update operator on any (6-7)');
   const inner = cur.ty.k === 'opt' ? { reg: cur.reg, ty: cur.ty.inner } : cur;
   if (cur.present) c.ins('!' + cur.present);
