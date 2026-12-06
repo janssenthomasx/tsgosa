@@ -11516,7 +11516,6 @@ export function taggedEq(c, l, r) {
   const tag = c.fresh('r'); c.ins(tag + ' = load ' + l.reg + '+0 as i64');
   const lp = c.fresh('r'); c.ins(lp + ' = load ' + l.reg + '+8 as i64');
   const rp = c.fresh('r'); c.ins(rp + ' = load ' + r.reg + '+8 as i64');
-  c.ins('!' + l.reg); c.ins('!' + r.reg);
   const opts = l.ty.k === 'union' ? l.ty.opts : [NUM, STR, BOOL, NULLT, UNDEF, arrT(ANY), objT([]), fnT([], ANY), SYM];
   const Lend2 = c.newLabel('TE2');
   let curTag = tag;
@@ -11564,6 +11563,10 @@ export function taggedEq(c, l, r) {
   c.fn.block(LeT);
   c.fn.jmp(Le);
   c.fn.block(Le);
+  // (cix) consume the operand registers AFTER the join: the tags-equal
+  // path used to consume them inside Ldo while the tags-differ path did
+  // not, and the two paths disagreed at Le (PhiStateConflict trap 1015).
+  c.ins('!' + l.reg); c.ins('!' + r.reg);
   const out = c.fresh('r');
   c.ins(out + ' = load ' + resSlot + '+0 as i64');
   return out;
