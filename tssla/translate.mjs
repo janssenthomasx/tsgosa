@@ -260,6 +260,32 @@ export function dictElemTag(ty) {
   return tag;
 }
 
+// (ciii-fix) Whether a struct field of (substituted, lit-unwrapped) type f
+// can be coerced to dict element type e by coerce() through a real
+// conversion rather than the silent fallthrough relabel. Mirrors the (xc)
+// tight boundary: only provable conversions; anything else rejects loudly
+// (6-7) at the call site in coerceObjToDict.
+function dictFieldConvertible(f, e) {
+  if (!f || !e) return false;
+  const fk = f.k, ek = e.k;
+  if (fk === ek) {
+    // arr->arr with mismatched element types would be relabelled by coerce
+    // (neither side any); require the element keys to match or an
+    // any-boundary (where coerce rebuilds per element). tup likewise.
+    if (fk === 'arr') return typeKey(f.elem) === typeKey(e.elem) || f.elem.k === 'any' || e.elem.k === 'any';
+    if (fk === 'tup') return typeKey(f) === typeKey(e);
+    return true;
+  }
+  if ((fk === 'num' || fk === 'enum') && (ek === 'num' || ek === 'enum')) return true;
+  // any unboxes with a tag check (6-7 loud on failure); null/undef convert
+  // to the target's sentinel -- the same conversion the dict write path does.
+  if (fk === 'any' || fk === 'null' || fk === 'undef') return true;
+  if (fk === 'obj' && ek === 'dict') return true; // recursive rebuild
+  if (fk === 'arr' && ek === 'tup') return true;
+  if (fk === 'tup' && ek === 'arr') return true;
+  return false;
+}
+
 // Any-tag of a Set element type — the same any-pair tag table as dictElemTag
 // (a Set stores any-pairs). Throws (loud) for element types with no tag
 // (any/union/opt/dict/date/void): those cannot round-trip through an any-pair.
@@ -9867,7 +9893,7 @@ export class Ctx {
     this.ins('store rt+' + off + ', ' + reg + ' as ptr');
   }
   // coerce a value to a target type; consumes val, returns new value
-  coerce(val, target) {
+  coerce(val, target, opts) {
     if (target && target.k === 'lit') target = target.base;
     if (val && val.ty && val.ty.k === 'lit') val = { reg: val.reg, ty: val.ty.base, present: val.present };
     if (!val || val.ty.k === 'void') return val;
@@ -9910,7 +9936,7 @@ export class Ctx {
     // a dict: only set<->set with the same element type is compatible.
     if (val.ty.k === 'set' && t.k !== 'set' && t.k !== 'opt') throw unsupported('SET_COERCE', 'set value into ' + t.k + ' type');
     if (val.ty.k === 'set' && t.k === 'set' && typeKey(val.ty.elem) !== typeKey(t.elem)) throw unsupported('SET_ELEM', 'set element type changes (' + typeKey(val.ty.elem) + ' -> ' + typeKey(t.elem) + ')');
-    if (t.k === 'dict' && val.ty.k === 'obj') return this.coerceObjToDict(val, t);
+    if (t.k === 'dict' && val.ty.k === 'obj') return this.coerceObjToDict(val, t, opts);
     if (t.k === 'any' && val.ty.k !== 'any') return { reg: this.boxAny(val), ty: ANY };
     // (pidx-census) any into a union: if no member is any, the value cannot
     // be placed in the {idx, payload} box without a runtime tag dispatch the
@@ -10289,18 +10315,67 @@ export class Ctx {
     this.ins('!' + src);
     return { reg: out, ty: arrT(ANY) };
   }
-  coerceObjToDict(val, t) {
-    // (objfield) Convert an object literal value (objT) into a dictionary of
-    // t.elem. The empty literal {} is the common case (a Record field
-    // initialiser): a fresh empty dict. A non-empty literal would need one
-    // dict_set per field (with a present-branch per opt field); that is NOT
-    // implemented — reject loudly instead of silently truncating the fields
-    // (the frozen obj->obj rebuild drops non-target fields without a word).
+  coerceObjToDict(val, t, opts) {
+    // (ciii-fix, DEF-TSA-AS-DICT-SEGFAULT) Rebuild an object value (objT)
+    // as a real dictionary of t.elem: __ts_dict_new() plus one dict_set per
+    // field, each value coerced to t.elem and boxed into an any-pair
+    // (exactly what the memberTarget dict write path does). Only the `as`
+    // path rebuilds (opts.asRebuild, set by TSAsExpression): the Record
+    // escape hatch's other parts -- a non-empty literal into a declared
+    // Record (v3/d5) -- keep their loud DICT_LITERAL reject, per the (ciii)
+    // acceptance; they belong to the separate three-part Record fix. The
+    // rebuild exists because the `as` used to relabel the struct pointer
+    // as a dict, and __ts_dict_get then dereferenced the first field word
+    // as a bucket head (segfault). An opt field is emitted only when
+    // present (present-branch); an absent opt field leaves the key out of
+    // the dict, so the read yields undefined -- the same value JS gives.
     // The element type must be boxable into an any-pair (dictElemTag).
+    // Field types whose conversion to the element type is not provable
+    // reject loudly (6-7) instead of silently relabelling through
+    // coerce's fallthrough (same tight boundary as the (xc) whole-array
+    // `as` rebuild).
     dictElemTag(t.elem);
-    if (val.ty.fields && val.ty.fields.length) throw unsupported('DICT_LITERAL', 'non-empty object literal into dictionary type (' + val.ty.fields.length + ' fields)');
+    const rebuild = !!(opts && opts.asRebuild);
+    if (!rebuild && val.ty.fields && val.ty.fields.length) throw unsupported('DICT_LITERAL', 'non-empty object literal into dictionary type (' + val.ty.fields.length + ' fields)');
     const d = this.fresh('r');
     this.ins(d + ' = call @__ts_dict_new()');
+    const fields = val.ty.fields || [];
+    for (let i = 0; i < fields.length; i++) {
+      const f = fields[i];
+      if (typeof f.name !== 'string') throw unsupported('DICT_LITERAL', 'object field without a static name into dictionary type');
+      if (f.kind === 'get' || f.kind === 'set') throw unsupported('DICT_LITERAL', 'object with accessor field into dictionary type');
+      const off = fieldOffset(fields, i);
+      const inner = fieldInner(f);
+      let fk = inner.k === 'lit' ? inner.base : inner;
+      let ek = t.elem.k === 'lit' ? t.elem.base : t.elem;
+      if (this.typeEnv && Object.keys(this.typeEnv).length) { fk = substType(fk, this.typeEnv); ek = substType(ek, this.typeEnv); }
+      if (!dictFieldConvertible(fk, ek)) throw unsupported('ANY_ESCAPE', 'object field type ' + typeKey(fk) + ' into dictionary element type ' + typeKey(ek) + ' without a provable conversion (6-7)');
+      const emitOne = () => {
+        const fv = this.fresh('r');
+        this.ins(fv + ' = load ' + val.reg + '+' + off + ' as ' + saTy(inner));
+        const cv = this.coerce({ reg: fv, ty: inner }, t.elem, opts);
+        const pair = this.boxAny(cv);
+        const key = this.litStr(f.name);
+        this.ins('call @__ts_dict_set(' + d + ', ' + key.reg + ', ' + pair + ')');
+        this.ins('!' + key.reg);
+        this.ins('!' + pair);
+      };
+      if (fieldIsOpt(f)) {
+        const fp = this.fresh('r');
+        this.ins(fp + ' = load ' + val.reg + '+' + (off + 8) + ' as i64');
+        const Lset = this.newLabel('ODS'), Lskip = this.newLabel('ODK'), Ljoin = this.newLabel('ODJ');
+        this.fn.br(fp, Lset, Lskip);
+        this.fn.block(Lset);
+        emitOne();
+        this.fn.jmp(Ljoin);
+        this.fn.block(Lskip);
+        this.fn.jmp(Ljoin);
+        this.fn.block(Ljoin);
+        this.ins('!' + fp);
+      } else {
+        emitOne();
+      }
+    }
     this.ins('!' + val.reg);
     return { reg: d, ty: t };
   }
@@ -11098,6 +11173,17 @@ export function genExpr(c, e) {
       // by ruling (boundary cases count as unprovable). Same-type,
       // literal and scalar `as` fall through to the relabel below.
       if (v.ty.k === 'arr' && target.k === 'arr' && typeKey(v.ty.elem) !== typeKey(target.elem) && (v.ty.elem.k === 'any' || target.elem.k === 'any')) return c.coerce(v, target);
+      // (ciii-fix, DEF-TSA-AS-DICT-SEGFAULT) An `as` from a plain object to
+      // a Record is NOT a relabel: the struct layout is not a dict header,
+      // so relabelling hands __ts_dict_get a struct pointer and it
+      // dereferences the first field word as a bucket head (segfault).
+      // Route it through coerce with the asRebuild flag: coerceObjToDict
+      // rebuilds the object as a real dict (one dict_set per field). Same
+      // class as the (xc) whole-array `as` rebuild. Other obj->dict
+      // coercions (a literal into a declared Record, v3/d5) keep their loud
+      // DICT_LITERAL reject -- they belong to the separate three-part
+      // Record fix, not to (ciii).
+      if (v.ty.k === 'obj' && target.k === 'dict') return c.coerce(v, target, { asRebuild: true });
       return { reg: v.reg, ty: target, present: v.present, borrow: v.borrow };
     }
     case 'TSSatisfiesExpression': {
