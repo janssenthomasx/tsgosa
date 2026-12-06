@@ -507,7 +507,6 @@ export function rejectScan(program, fileCtx) {
         if (n.callee.type === 'MemberExpression') {
           const o = n.callee.object, mn = memberName(n.callee);
           if (isId(o, 'Reflect')) add(n, 'UNSUPPORTED_REFLECT_META', 'Reflect.*');
-          if (isId(o, 'Array') && mn === 'isArray') add(n, 'UNSUPPORTED_ARRAY_ISARRAY', 'Array.isArray (dynamic tag surface)');
           if (isId(o, 'Proxy')) add(n, 'UNSUPPORTED_REFLECT_META', 'Proxy.*');
         }
         if (isId(n.callee, 'Proxy')) add(n, 'UNSUPPORTED_REFLECT_META', 'Proxy');
@@ -13911,9 +13910,10 @@ export function arrayFrom(c, e) {
   }
   throw unsupported('ARRAY_STATIC', 'Array.from of ' + srcTy.k);
 }
-// Array.from / Array.of (gap #2). Array.isArray stays rejected by the
-// rejectScan pre-scan (UNSUPPORTED_ARRAY_ISARRAY, dynamic tag surface);
-// other statics keep the ARRAY_STATIC rejection.
+// Array.from / Array.of (gap #2). Array.isArray is a runtime tag check
+// (singletons-fix, J05): tag 5 for any, member-index compare for unions,
+// present flag for opts, statically decidable otherwise. Other statics
+// keep the ARRAY_STATIC rejection.
 export function arrayStaticCall(c, mn, e) {
   if (mn === 'of') {
     const args = e.arguments || [];
@@ -13925,6 +13925,91 @@ export function arrayStaticCall(c, mn, e) {
     }
     const elems = args.map(a => genExpr(c, a));
     return { reg: buildArray(c, elems, m), ty: arrT(m) };
+  }
+  if (mn === 'isArray') {
+    // (singletons-fix, J05) Array.isArray: a runtime tag check on the
+    // argument. The any tag table (boxAny) is num:0 str:1 bool:2 null:3
+    // undef:4 arr:5 obj:6 cls:6 fn:7 sym:8 tup:5, so an array is tag 5.
+    // A union value is a 16-byte [member-idx, payload] box (coerce), so
+    // isArray on a union compares the member index against the array
+    // members. An opt value carries a present flag (present||1). All other
+    // concrete types are statically not arrays. Zero arguments is false
+    // (JS semantics); extra arguments are ignored.
+    const args = e.arguments || [];
+    if (!args.length) return { reg: c.constI64(0), ty: BOOL };
+    const a = genExpr(c, args[0]);
+    const k = a.ty.k;
+    if (k === 'arr' || k === 'tup') { c.dropV(a); return { reg: c.constI64(1), ty: BOOL }; }
+    if (k === 'any') {
+      const tag = c.fresh('r'); c.ins(tag + ' = load ' + a.reg + '+0 as i64');
+      const eq = c.fresh('r'); c.ins(eq + ' = eq ' + tag + ', 5');
+      c.ins('!' + tag); c.ins('!' + a.reg);
+      return { reg: eq, ty: BOOL };
+    }
+    if (k === 'opt') {
+      // An opt value is (reg, present): the array test is present AND the
+      // inner test. The inner union case is a member-index compare on the
+      // union box (same [idx, payload] layout as the union branch below);
+      // the inner any case is a tag check on the any-pair.
+      const inner = a.ty.inner;
+      const p = a.present || c.constI64(1);
+      let innerRes = null;
+      if (inner.k === 'arr' || inner.k === 'tup') {
+        innerRes = c.constI64(1);
+      } else if (inner.k === 'any') {
+        const tag = c.fresh('r'); c.ins(tag + ' = load ' + a.reg + '+0 as i64');
+        innerRes = c.fresh('r'); c.ins(innerRes + ' = eq ' + tag + ', 5');
+        c.ins('!' + tag);
+      } else if (inner.k === 'union') {
+        const idxs = [];
+        inner.opts.forEach((o, i) => { if (o.k === 'arr' || o.k === 'tup') idxs.push(i); });
+        if (!idxs.length) innerRes = c.constI64(0);
+        else if (idxs.length === inner.opts.length) innerRes = c.constI64(1);
+        else {
+          const idx = c.fresh('r'); c.ins(idx + ' = load ' + a.reg + '+0 as i64');
+          let acc = null;
+          for (const i of idxs) {
+            const eq = c.fresh('r'); c.ins(eq + ' = eq ' + idx + ', ' + i);
+            if (!acc) acc = eq;
+            else { const n = c.fresh('r'); c.ins(n + ' = or ' + acc + ', ' + eq); c.ins('!' + acc); c.ins('!' + eq); acc = n; }
+          }
+          c.ins('!' + idx);
+          innerRes = acc;
+        }
+      } else if (['num', 'str', 'bool', 'null', 'undef', 'obj', 'cls', 'fn', 'sym', 'enum', 'lit', 'dict', 'set', 'date', 'void'].includes(inner.k)) {
+        innerRes = c.constI64(0);
+      } else {
+        c.ins('!' + p); c.dropV(a);
+        throw unsupported('ARRAY_STATIC', 'Array.isArray of opt<' + inner.k + '>');
+      }
+      const pr = c.fresh('r'); c.ins(pr + ' = ne ' + p + ', 0');
+      const r = c.fresh('r'); c.ins(r + ' = and ' + pr + ', ' + innerRes);
+      c.ins('!' + p); c.ins('!' + pr); c.ins('!' + innerRes); c.ins('!' + a.reg);
+      return { reg: r, ty: BOOL };
+    }
+    if (k === 'union') {
+      const idxs = [];
+      a.ty.opts.forEach((o, i) => { if (o.k === 'arr' || o.k === 'tup') idxs.push(i); });
+      if (!idxs.length) { c.dropV(a); return { reg: c.constI64(0), ty: BOOL }; }
+      if (idxs.length === a.ty.opts.length) { c.dropV(a); return { reg: c.constI64(1), ty: BOOL }; }
+      const idx = c.fresh('r'); c.ins(idx + ' = load ' + a.reg + '+0 as i64');
+      let acc = null;
+      for (const i of idxs) {
+        const eq = c.fresh('r'); c.ins(eq + ' = eq ' + idx + ', ' + i);
+        if (!acc) acc = eq;
+        else { const n = c.fresh('r'); c.ins(n + ' = or ' + acc + ', ' + eq); c.ins('!' + acc); c.ins('!' + eq); acc = n; }
+      }
+      c.ins('!' + idx); c.ins('!' + a.reg);
+      return { reg: acc, ty: BOOL };
+    }
+    // Only the proven non-array concrete kinds answer false here. A type
+    // parameter (or any future kind) has no decidable answer, so it rejects
+    // loudly instead of silently answering false.
+    if (['num', 'str', 'bool', 'null', 'undef', 'obj', 'cls', 'fn', 'sym', 'enum', 'lit', 'dict', 'set', 'date', 'void'].includes(k)) {
+      c.dropV(a); return { reg: c.constI64(0), ty: BOOL };
+    }
+    c.dropV(a);
+    throw unsupported('ARRAY_STATIC', 'Array.isArray of ' + k);
   }
   if (mn === 'from') return arrayFrom(c, e);
   throw unsupported('ARRAY_STATIC', 'Array.' + mn);
