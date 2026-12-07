@@ -2711,7 +2711,7 @@ L_ENTRY:
     !b
     return r
 
-@__ts_arr_grow(a: ptr) -> ptr:
+@__ts_arr_grow(a: ptr, stride: i64) -> ptr:
 L_ENTRY:
     len = load a+0 as u64
     cap = load a+8 as u64
@@ -2727,12 +2727,12 @@ L_FOUR:
 L_ALLOC:
     !isz
     nc2 = load nc_slot+0 as u64
-    esz = mul nc2, 8
+    esz = mul nc2, stride
     tot = add esz, 16
     !esz
     na = alloc tot
     !tot
-    used = mul len, 8
+    used = mul len, stride
     tot2 = add used, 16
     !used
     call @__ts_memcpy(na, a, tot2)
@@ -2743,6 +2743,7 @@ L_ALLOC:
     !len
     !cap
     !a
+    !stride
     return na
 
 @__ts_print_str(s: ptr) -> void:
@@ -10152,8 +10153,10 @@ export class Ctx {
         const Lh = this.newLabel('TCH'), Lz = this.newLabel('TCZ'), LzT = this.newLabel('TCZT'), Ln = this.newLabel('TCN');
         this.fn.br(has, Lh, LzT);
         this.fn.block(Lh);
-        const ev = this.fresh('r'); this.ins(ev + ' = load ' + val.reg + '+' + (16 + i * 8) + ' as ' + saTy(val.ty.elem));
-        const cv = this.coerce({ reg: ev, ty: val.ty.elem, knownMember: val.litElemTys ? val.litElemTys[i] : undefined }, et);
+        const ev = this.fresh('r'); this.ins(ev + ' = load ' + val.reg + '+' + (16 + i * arrElemStride(val.ty.elem)) + ' as ' + saTy(val.ty.elem));
+        const evObj = { reg: ev, ty: val.ty.elem, knownMember: val.litElemTys ? val.litElemTys[i] : undefined };
+        if (val.ty.elem.k === 'opt') { const evp = this.fresh('r'); this.ins(evp + ' = load ' + val.reg + '+' + (16 + i * arrElemStride(val.ty.elem) + 8) + ' as i64'); evObj.present = evp; }
+        const cv = this.coerce(evObj, et);
         this.ins('store ' + out + '+' + (i * 8) + ', ' + cv.reg + ' as ' + saTy(et)); this.ins('!' + cv.reg);
         this.fn.jmp(Ln);
         this.fn.block(LzT);
@@ -12516,7 +12519,8 @@ export function arrIndexRead(c, base, bt, idx) {
     c.ins('!' + p);
     return { reg: v, ty: ety };
   }
-  c.ins(eo + ' = mul ' + ii + ', 8');
+  const st = arrElemStride(bt.elem);
+  c.ins(eo + ' = mul ' + ii + ', ' + st);
   c.ins('!' + ii);
   const o2 = c.fresh('r');
   c.ins(o2 + ' = add ' + eo + ', 16');
@@ -12526,11 +12530,15 @@ export function arrIndexRead(c, base, bt, idx) {
   c.ins('!' + o2);
   const v = c.fresh('r');
   c.ins(v + ' = load ' + p + '+0 as ' + saTy(bt.elem));
-  c.ins('!' + p);
   if (bt.elem.k === 'opt') {
-    // opt elements are stored as value only in arrays (presence tracked by undefined sentinel)
-    return { reg: v, ty: bt.elem };
+    // (cxxiv-fix, store_present) opt elements carry presence in the slot
+    // (payload +0, present i64 +8); the read rebuilds it.
+    const pr = c.fresh('r');
+    c.ins(pr + ' = load ' + p + '+8 as i64');
+    c.ins('!' + p);
+    return { reg: v, ty: bt.elem, present: pr };
   }
+  c.ins('!' + p);
   return { reg: v, ty: bt.elem };
 }
 export function arrIndexWrite(c, base, bt, idx, val) {
@@ -12571,8 +12579,9 @@ export function arrIndexWrite(c, base, bt, idx, val) {
   c.ins('!' + len);
   c.fn.jmp(Lm);
   c.fn.block(Lm);
+  const st = arrElemStride(bt.elem);
   const eo = c.fresh('r');
-  c.ins(eo + ' = mul ' + ii + ', 8');
+  c.ins(eo + ' = mul ' + ii + ', ' + st);
   c.ins('!' + ii);
   const o2 = c.fresh('r');
   c.ins(o2 + ' = add ' + eo + ', 16');
@@ -12581,9 +12590,16 @@ export function arrIndexWrite(c, base, bt, idx, val) {
   c.ins(p + ' = ptr_add ' + base.reg + ', ' + o2);
   c.ins('!' + o2);
   c.ins('store ' + p + '+0, ' + val.reg + ' as ' + saTy(bt.elem));
+  if (bt.elem.k === 'opt') {
+    // (cxxiv-fix, store_present) store the presence alongside the payload.
+    // val was coerced to the opt element type, so it carries present.
+    const pr = val.present || c.constI64(1);
+    c.ins('store ' + p + '+8, ' + pr + ' as i64');
+    c.ins('!' + pr);
+    // pr is val.present when it exists, already dropped; do not drop again
+  } else if (val.present) c.ins('!' + val.present);
   c.ins('!' + p);
   c.ins('!' + val.reg);
-  if (val.present) c.ins('!' + val.present);
 }
 export function genAssign(c, e) {
   if ((e.left.type === 'ArrayPattern' || e.left.type === 'ObjectPattern') && e.operator === '=') {
@@ -13406,15 +13422,21 @@ export function callVt(c, base, ci, lay, key, argNodes, tenv) {
 }
 export function buildArray(c, elems, elemTy) {
   const n = elems.length;
+  const st = arrElemStride(elemTy);
   const arr = c.fresh('r');
-  c.ins(arr + ' = alloc ' + (16 + n * 8));
+  c.ins(arr + ' = alloc ' + (16 + n * st));
   c.ins('store ' + arr + '+0, ' + n + ' as u64');
   c.ins('store ' + arr + '+8, ' + n + ' as u64');
   elems.forEach((v, i) => {
     const cv = c.coerce(v, elemTy);
-    c.ins('store ' + arr + '+' + (16 + i * 8) + ', ' + cv.reg + ' as ' + saTy(elemTy));
+    c.ins('store ' + arr + '+' + (16 + i * st) + ', ' + cv.reg + ' as ' + saTy(elemTy));
     c.ins('!' + cv.reg);
-    if (cv.present) c.ins('!' + cv.present);
+    if (elemTy.k === 'opt') {
+      // (cxxiv-fix, store_present) store the presence alongside the payload
+      const pr = cv.present || c.constI64(1);
+      c.ins('store ' + arr + '+' + (16 + i * st + 8) + ', ' + pr + ' as i64');
+      c.ins('!' + pr);
+    } else if (cv.present) c.ins('!' + cv.present);
   });
   return arr;
 }
@@ -13820,7 +13842,7 @@ export function allocLenArr(c, lenI, elemTy, zeroFill) {
   c.fn.block(Lm);
   const lenA = c.fresh('r'); c.ins(lenA + ' = load ' + lenSlot + '+0 as u64');
   const lenB = c.fresh('r'); c.ins(lenB + ' = load ' + lenSlot + '+0 as u64');
-  const arr = allocArrDyn(c, lenA, lenB);
+  const arr = allocArrDyn(c, lenA, lenB, elemTy);
   const bt = arrT(elemTy);
   if (zeroFill === false) return { reg: arr, ty: bt };
   const zv = elemTy.k === 'any'
@@ -13829,7 +13851,9 @@ export function allocLenArr(c, lenI, elemTy, zeroFill) {
   const valSlot = c.fresh('s'); c.ins(valSlot + ' = stack_alloc 8');
   c.ins('store ' + valSlot + '+0, ' + zv.reg + ' as ' + saTy(elemTy));
   c.ins('!' + zv.reg);
-  if (zv.present) c.ins('!' + zv.present);
+  const valPSlot = elemTy.k === 'opt' ? (() => { const s = c.fresh('s'); c.ins(s + ' = stack_alloc 8'); return s; })() : null;
+  if (valPSlot) { c.ins('store ' + valPSlot + '+0, ' + (zv.present || '1') + ' as i64'); if (zv.present) c.ins('!' + zv.present); }
+  else if (zv.present) c.ins('!' + zv.present);
   const iSlot = c.fresh('s'); c.ins(iSlot + ' = stack_alloc 8');
   c.ins('store ' + iSlot + '+0, 0 as u64');
   const Lc = c.newLabel('ALC'), Lb = c.newLabel('ALB'), Le = c.newLabel('ALE');
@@ -13841,8 +13865,10 @@ export function allocLenArr(c, lenI, elemTy, zeroFill) {
   c.fn.br(more, Lb, Le);
   c.fn.block(Lb);
   const v = c.fresh('r'); c.ins(v + ' = load ' + valSlot + '+0 as ' + saTy(elemTy));
+  let vp = null;
+  if (valPSlot) { vp = c.fresh('r'); c.ins(vp + ' = load ' + valPSlot + '+0 as i64'); }
   const i1 = c.fresh('r'); c.ins(i1 + ' = load ' + iSlot + '+0 as u64');
-  writeElemAt(c, arr, bt, i1, { reg: v, ty: elemTy });
+  writeElemAt(c, arr, bt, i1, vp ? { reg: v, ty: elemTy, present: vp } : { reg: v, ty: elemTy });
   const cur = c.fresh('r'); c.ins(cur + ' = load ' + iSlot + '+0 as u64');
   const nx = c.fresh('r'); c.ins(nx + ' = add ' + cur + ', 1'); c.ins('!' + cur);
   c.ins('store ' + iSlot + '+0, ' + nx + ' as u64'); c.ins('!' + nx);
@@ -13943,7 +13969,7 @@ export function arrayFrom(c, e) {
     const retTy = cb.ty.ret;
     if (retTy.k === 'void') throw unsupported('ARRAY_FROM', 'Array.from mapfn returns void');
     const resTy = arrT(retTy);
-    const out = allocArrDyn(c, arrLenReg(c, src.reg), arrLenReg(c, src.reg));
+    const out = allocArrDyn(c, arrLenReg(c, src.reg), arrLenReg(c, src.reg), retTy);
     const baseSlot = arrBaseSlot(c, src);
     arrayFromMapLoop(c, cb, out, resTy, baseSlot, bt, (iReg) => {
       const b = c.fresh('r'); c.ins(b + ' = load ' + baseSlot + '+0 as ptr');
@@ -14334,7 +14360,7 @@ export function applyCall(c, fv, selfReg, arrV) {
     const values = [];
     for (let i = 0; i < n; i++) {
       const ev = c.fresh('r');
-      c.ins(ev + ' = load ' + arrReg + '+' + (16 + i * 8) + ' as ptr');
+      c.ins(ev + ' = load ' + arrReg + '+' + (16 + i * (arrV && arrV.ty && arrV.ty.k === 'arr' ? arrElemStride(arrV.ty.elem) : 8)) + ' as ptr');
       values.push({ reg: ev, ty: ANY });
     }
     const r = callClosureValues(c, fv, selfReg, values);
@@ -15304,6 +15330,21 @@ export function numMethod(c, base, mn, e) {
 }
 // ---- Array std surface (line A, 2026-11-29): shared emission helpers ----
 // Array layout: +0 len u64, +8 cap u64, elements 8-byte slots from +16.
+// (cxxiv-fix, store_present) An opt element carries its presence in the
+// slot (payload +0, present i64 +8), so opt-element arrays use 16-byte
+// slots; every other element type keeps the 8-byte slot. The stride is a
+// property of the array's static element type, so every layout touch point
+// (buildArray, arrIndexRead/Write, allocArrDyn, elemPtrReg, the byte-level
+// copies, __ts_arr_grow) must use it. Tuples keep their own 8-byte slots
+// with no header and are untouched.
+export function arrElemStride(elemTy) { return elemTy && elemTy.k === 'opt' ? 16 : 8; }
+// Present flag for a value being placed into an opt slot: the value's own
+// present when it has one, 0 for a null/undefined value, else 1.
+export function optPresent(c, v) {
+  if (v.present) return v.present;
+  if (v.ty.k === 'undef' || v.ty.k === 'null') return c.constI64(0);
+  return c.constI64(1);
+}
 export function arrLenReg(c, baseReg) {
   const l = c.fresh('r'); c.ins(l + ' = load ' + baseReg + '+0 as u64'); return l;
 }
@@ -15316,16 +15357,17 @@ export function sliceBoundI64(c, xI64, lenU64) {
   const r = c.fresh('r'); c.ins(r + ' = call @__ts_slice_bound(' + xI64 + ', ' + lens + ', 0)');
   c.ins('!' + xI64); c.ins('!' + lens); return r;
 }
-export function allocArrDyn(c, lenU64, capU64) {
-  const bytes = c.fresh('r'); c.ins(bytes + ' = mul ' + capU64 + ', 8');
+export function allocArrDyn(c, lenU64, capU64, elemTy) {
+  const st = arrElemStride(elemTy);
+  const bytes = c.fresh('r'); c.ins(bytes + ' = mul ' + capU64 + ', ' + st);
   const total = c.fresh('r'); c.ins(total + ' = add ' + bytes + ', 16'); c.ins('!' + bytes);
   const buf = c.fresh('r'); c.ins(buf + ' = alloc ' + total); c.ins('!' + total);
   c.ins('store ' + buf + '+0, ' + lenU64 + ' as u64');
   c.ins('store ' + buf + '+8, ' + capU64 + ' as u64');
   c.ins('!' + lenU64); c.ins('!' + capU64); return buf;
 }
-export function elemPtrReg(c, baseReg, iReg) {
-  const eo = c.fresh('r'); c.ins(eo + ' = mul ' + iReg + ', 8'); c.ins('!' + iReg);
+export function elemPtrReg(c, baseReg, iReg, elemTy) {
+  const eo = c.fresh('r'); c.ins(eo + ' = mul ' + iReg + ', ' + arrElemStride(elemTy)); c.ins('!' + iReg);
   const o2 = c.fresh('r'); c.ins(o2 + ' = add ' + eo + ', 16'); c.ins('!' + eo);
   const p = c.fresh('r'); c.ins(p + ' = ptr_add ' + baseReg + ', ' + o2); c.ins('!' + o2); return p;
 }
@@ -15382,9 +15424,10 @@ export function arrBaseSlot(c, base) {
   return s;
 }
 export function arrShallowCopy(c, val) {
-  const out = allocArrDyn(c, arrLenReg(c, val.reg), arrLenReg(c, val.reg));
+  const st = arrElemStride(val.ty && val.ty.elem);
+  const out = allocArrDyn(c, arrLenReg(c, val.reg), arrLenReg(c, val.reg), val.ty && val.ty.elem);
   const len = arrLenReg(c, val.reg);
-  const bytes = c.fresh('r'); c.ins(bytes + ' = mul ' + len + ', 8'); c.ins('!' + len);
+  const bytes = c.fresh('r'); c.ins(bytes + ' = mul ' + len + ', ' + st); c.ins('!' + len);
   const src = c.fresh('r'); c.ins(src + ' = ptr_add ' + val.reg + ', 16');
   const dst = c.fresh('r'); c.ins(dst + ' = ptr_add ' + out + ', 16');
   c.ins('call @__ts_memcpy(' + dst + ', ' + src + ', ' + bytes + ')');
@@ -15411,7 +15454,9 @@ export function arrSortDefaultInPlace(c, base) {
   const key = arrIndexRead(c, { reg: base.reg, ty: bt }, bt, { reg: iF, ty: NUM });
   c.ins('store ' + keySlot + '+0, ' + key.reg + ' as ' + saTy(elemTy));
   c.ins('!' + key.reg);
-  if (key.present) c.ins('!' + key.present);
+  const keyPSlot = elemTy.k === 'opt' ? (() => { const s = c.fresh('s'); c.ins(s + ' = stack_alloc 8'); return s; })() : null;
+  if (keyPSlot) { c.ins('store ' + keyPSlot + '+0, ' + (key.present || '1') + ' as i64'); if (key.present) c.ins('!' + key.present); }
+  else if (key.present) c.ins('!' + key.present);
   const jm = c.fresh('r'); c.ins(jm + ' = sub ' + i + ', 1');
   c.ins('store ' + jSlot + '+0, ' + jm + ' as i64');
   c.ins('!' + jm);
@@ -15429,8 +15474,10 @@ export function arrSortDefaultInPlace(c, base) {
   const jF = c.fresh('r'); c.ins(jF + ' = sitofp ' + j + ' as f64');
   const ej = arrIndexRead(c, { reg: base.reg, ty: bt }, bt, { reg: jF, ty: NUM });
   const kv = c.fresh('r'); c.ins(kv + ' = load ' + keySlot + '+0 as ' + saTy(elemTy));
+  let kp = null;
+  if (keyPSlot) { kp = c.fresh('r'); c.ins(kp + ' = load ' + keyPSlot + '+0 as i64'); }
   const es = c.toStr(ej);
-  const ks = c.toStr({ reg: kv, ty: elemTy });
+  const ks = c.toStr(kp ? { reg: kv, ty: elemTy, present: kp } : { reg: kv, ty: elemTy });
   const rr = c.fresh('r'); c.ins(rr + ' = call @__ts_str_cmp(' + es.reg + ', ' + ks.reg + ')');
   c.ins('!' + es.reg); c.ins('!' + ks.reg);
   const gt = c.fresh('r'); c.ins(gt + ' = sgt ' + rr + ', 0'); c.ins('!' + rr);
@@ -15462,7 +15509,9 @@ export function arrSortDefaultInPlace(c, base) {
   const jpF = c.fresh('r'); c.ins(jpF + ' = sitofp ' + jp + ' as f64');
   c.ins('!' + jp);
   const kv2 = c.fresh('r'); c.ins(kv2 + ' = load ' + keySlot + '+0 as ' + saTy(elemTy));
-  arrIndexWrite(c, { reg: base.reg, ty: bt }, bt, { reg: jpF, ty: NUM }, { reg: kv2, ty: elemTy });
+  let kp2 = null;
+  if (keyPSlot) { kp2 = c.fresh('r'); c.ins(kp2 + ' = load ' + keyPSlot + '+0 as i64'); }
+  arrIndexWrite(c, { reg: base.reg, ty: bt }, bt, { reg: jpF, ty: NUM }, kp2 ? { reg: kv2, ty: elemTy, present: kp2 } : { reg: kv2, ty: elemTy });
   const ic = c.fresh('r'); c.ins(ic + ' = load ' + iSlot + '+0 as u64');
   const inx = c.fresh('r'); c.ins(inx + ' = add ' + ic + ', 1');
   c.ins('!' + ic);
@@ -15552,7 +15601,7 @@ export function arrUnshift(c, e, arrTy) {
     c.fn.br(full, Lg, Le);
     c.fn.block(Lg);
     const grown = c.fresh('r');
-    c.ins(grown + ' = call @__ts_arr_grow(' + cur0 + ')');
+    c.ins(grown + ' = call @__ts_arr_grow(' + cur0 + ', ' + arrElemStride(arrTy.elem) + ')');
     c.ins('!' + cur0);
     t.write({ reg: grown, ty: arrTy });
     const cur1 = t.read();
@@ -15670,13 +15719,13 @@ export function arrSplice(c, e, arrTy) {
   const dc = c.fresh('r'); c.ins(dc + ' = load ' + dcSlot + '+0 as i64');
   const dcU = c.fresh('r'); c.ins(dcU + ' = trunc ' + dc + ' as u64'); c.ins('!' + dc);
   const dcU2 = c.fresh('r'); c.ins(dcU2 + ' = load ' + dcSlot + '+0 as u64');
-  const removed = allocArrDyn(c, dcU, dcU2);
+  const removed = allocArrDyn(c, dcU, dcU2, elemTy);
   {
     const cur = c.fresh('r'); c.ins(cur + ' = load ' + curSlot + '+0 as ptr');
     const dcB = c.fresh('r'); c.ins(dcB + ' = load ' + dcSlot + '+0 as i64');
-    const bytes = c.fresh('r'); c.ins(bytes + ' = mul ' + dcB + ', 8'); c.ins('!' + dcB);
+    const bytes = c.fresh('r'); c.ins(bytes + ' = mul ' + dcB + ', ' + arrElemStride(elemTy)); c.ins('!' + dcB);
     const srcp = c.fresh('r');
-    const so = c.fresh('r'); c.ins(so + ' = mul ' + start + ', 8');
+    const so = c.fresh('r'); c.ins(so + ' = mul ' + start + ', ' + arrElemStride(elemTy));
     const so2 = c.fresh('r'); c.ins(so2 + ' = add ' + so + ', 16'); c.ins('!' + so);
     c.ins(srcp + ' = ptr_add ' + cur + ', ' + so2); c.ins('!' + so2);
     const dst = c.fresh('r'); c.ins(dst + ' = ptr_add ' + removed + ', 16');
@@ -15702,7 +15751,7 @@ export function arrSplice(c, e, arrTy) {
     c.fn.br(full, Lg, Le);
     c.fn.block(Lg);
     const grown = c.fresh('r');
-    c.ins(grown + ' = call @__ts_arr_grow(' + cur + ')');
+    c.ins(grown + ' = call @__ts_arr_grow(' + cur + ', ' + arrElemStride(arrTy.elem) + ')');
     c.ins('!' + cur);
     t.write({ reg: grown, ty: arrTy });
     const cur1 = t.read();
@@ -15893,7 +15942,9 @@ export function arrMethod(c, base, mn, e) {
       const needleSlot = c.fresh('s'); c.ins(needleSlot + ' = stack_alloc 8');
       c.ins('store ' + needleSlot + '+0, ' + needle.reg + ' as ' + saTy(elemTy));
       c.ins('!' + needle.reg);
-      if (needle.present) c.ins('!' + needle.present);
+      const needlePSlot = elemTy.k === 'opt' ? (() => { const s = c.fresh('s'); c.ins(s + ' = stack_alloc 8'); return s; })() : null;
+      if (needlePSlot) { const np0 = optPresent(c, needle); c.ins('store ' + needlePSlot + '+0, ' + np0 + ' as i64'); c.ins('!' + np0); }
+      else if (needle.present) c.ins('!' + needle.present);
       const Lc = c.newLabel('IC'), Lb = c.newLabel('IB'), Lhit = c.newLabel('IH'), Le = c.newLabel('IE'), Let = c.newLabel('IET');
       c.fn.jmp(Lc);
       c.fn.block(Lc);
@@ -15909,7 +15960,9 @@ export function arrMethod(c, base, mn, e) {
       const idxF = c.fresh('r'); c.ins(idxF + ' = sitofp ' + i + ' as f64');
       const elem = arrIndexRead(c, { reg: base.reg, ty: bt }, bt, { reg: idxF, ty: NUM });
       const nv = c.fresh('r'); c.ins(nv + ' = load ' + needleSlot + '+0 as ' + saTy(elemTy));
-      const eq = strictEq(c, elem, { reg: nv, ty: elemTy }, false);
+      let np = null;
+      if (needlePSlot) { np = c.fresh('r'); c.ins(np + ' = load ' + needlePSlot + '+0 as i64'); }
+      const eq = strictEq(c, elem, np ? { reg: nv, ty: elemTy, present: np } : { reg: nv, ty: elemTy }, false);
       const Lb2 = c.newLabel('IB2');
       c.fn.br(eq, Lhit, Lb2);
       c.fn.block(Lhit);
@@ -15972,7 +16025,9 @@ export function arrMethod(c, base, mn, e) {
       const needleSlot = c.fresh('s'); c.ins(needleSlot + ' = stack_alloc 8');
       c.ins('store ' + needleSlot + '+0, ' + needle.reg + ' as ' + saTy(elemTy));
       c.ins('!' + needle.reg);
-      if (needle.present) c.ins('!' + needle.present);
+      const needlePSlot = elemTy.k === 'opt' ? (() => { const s = c.fresh('s'); c.ins(s + ' = stack_alloc 8'); return s; })() : null;
+      if (needlePSlot) { const np0 = optPresent(c, needle); c.ins('store ' + needlePSlot + '+0, ' + np0 + ' as i64'); c.ins('!' + np0); }
+      else if (needle.present) c.ins('!' + needle.present);
       const len = arrLenReg(c, base.reg);
       const lenI = c.fresh('r'); c.ins(lenI + ' = sext ' + len + ' as i64'); c.ins('!' + len);
       const sSlot = c.fresh('s'); c.ins(sSlot + ' = stack_alloc 8');
@@ -16025,7 +16080,9 @@ export function arrMethod(c, base, mn, e) {
       const i1 = c.fresh('r'); c.ins(i1 + ' = load ' + iSlot + '+0 as i64');
       const elem = readElemAt(c, base.reg, bt, i1);
       const nv = c.fresh('r'); c.ins(nv + ' = load ' + needleSlot + '+0 as ' + saTy(elemTy));
-      const eq = strictEq(c, elem, { reg: nv, ty: elemTy }, false);
+      let np = null;
+      if (needlePSlot) { np = c.fresh('r'); c.ins(np + ' = load ' + needlePSlot + '+0 as i64'); }
+      const eq = strictEq(c, elem, np ? { reg: nv, ty: elemTy, present: np } : { reg: nv, ty: elemTy }, false);
       c.fn.br(eq, Lhit, Lnx);
       c.fn.block(Lhit);
       c.ins('!' + i);
@@ -16167,7 +16224,9 @@ export function arrMethod(c, base, mn, e) {
       const valSlot = c.fresh('s'); c.ins(valSlot + ' = stack_alloc 8');
       c.ins('store ' + valSlot + '+0, ' + val.reg + ' as ' + saTy(elemTy));
       c.ins('!' + val.reg);
-      if (val.present) c.ins('!' + val.present);
+      const valPSlot = elemTy.k === 'opt' ? (() => { const s = c.fresh('s'); c.ins(s + ' = stack_alloc 8'); return s; })() : null;
+      if (valPSlot) { const vp0 = optPresent(c, val); c.ins('store ' + valPSlot + '+0, ' + vp0 + ' as i64'); c.ins('!' + vp0); }
+      else if (val.present) c.ins('!' + val.present);
       const startI = e.arguments.length > 1
         ? sliceBoundI64(c, numToI64(c, genExpr(c, e.arguments[1])), arrLenReg(c, base.reg))
         : c.constI64(0);
@@ -16188,8 +16247,10 @@ export function arrMethod(c, base, mn, e) {
       c.fn.br(more, Lb, Le);
       c.fn.block(Lb);
       const v = c.fresh('r'); c.ins(v + ' = load ' + valSlot + '+0 as ' + saTy(elemTy));
+      let vp = null;
+      if (valPSlot) { vp = c.fresh('r'); c.ins(vp + ' = load ' + valPSlot + '+0 as i64'); }
       const i1 = c.fresh('r'); c.ins(i1 + ' = load ' + iSlot + '+0 as i64');
-      writeElemAt(c, base.reg, bt, i1, { reg: v, ty: elemTy });
+      writeElemAt(c, base.reg, bt, i1, vp ? { reg: v, ty: elemTy, present: vp } : { reg: v, ty: elemTy });
       const cur = c.fresh('r'); c.ins(cur + ' = load ' + iSlot + '+0 as u64');
       const nx = c.fresh('r'); c.ins(nx + ' = add ' + cur + ', 1'); c.ins('!' + cur);
       c.ins('store ' + iSlot + '+0, ' + nx + ' as u64'); c.ins('!' + nx);
@@ -16236,14 +16297,14 @@ export function arrMethod(c, base, mn, e) {
       c.fn.block(Ldo);
       const cnt2 = c.fresh('r'); c.ins(cnt2 + ' = load ' + cntSlot + '+0 as i64');
       const cntu = c.fresh('r'); c.ins(cntu + ' = trunc ' + cnt2 + ' as u64'); c.ins('!' + cnt2);
-      const bytes = c.fresh('r'); c.ins(bytes + ' = mul ' + cntu + ', 8'); c.ins('!' + cntu);
+      const bytes = c.fresh('r'); c.ins(bytes + ' = mul ' + cntu + ', ' + arrElemStride(elemTy)); c.ins('!' + cntu);
       const tmp = c.fresh('r'); c.ins(tmp + ' = alloc ' + bytes);
       const s2 = c.fresh('r'); c.ins(s2 + ' = load ' + sSlot + '+0 as i64');
-      const srcp = elemPtrReg(c, base.reg, s2);
+      const srcp = elemPtrReg(c, base.reg, s2, elemTy);
       c.ins('call @__ts_memcpy(' + tmp + ', ' + srcp + ', ' + bytes + ')');
       c.ins('!' + srcp);
       const t2 = c.fresh('r'); c.ins(t2 + ' = load ' + tSlot + '+0 as i64');
-      const dstp = elemPtrReg(c, base.reg, t2);
+      const dstp = elemPtrReg(c, base.reg, t2, elemTy);
       c.ins('call @__ts_memcpy(' + dstp + ', ' + tmp + ', ' + bytes + ')');
       c.ins('!' + dstp); c.ins('!' + tmp); c.ins('!' + bytes);
       c.fn.jmp(Lm2);
@@ -16280,10 +16341,10 @@ export function arrMethod(c, base, mn, e) {
       c.fn.block(Lm);
       const cntA = c.fresh('r'); c.ins(cntA + ' = load ' + cntSlot + '+0 as u64');
       const cntB = c.fresh('r'); c.ins(cntB + ' = load ' + cntSlot + '+0 as u64');
-      const out = allocArrDyn(c, cntA, cntB);
+      const out = allocArrDyn(c, cntA, cntB, elemTy);
       const cntC = c.fresh('r'); c.ins(cntC + ' = load ' + cntSlot + '+0 as i64');
-      const bytes = c.fresh('r'); c.ins(bytes + ' = mul ' + cntC + ', 8'); c.ins('!' + cntC);
-      const srcp = elemPtrReg(c, base.reg, from);
+      const bytes = c.fresh('r'); c.ins(bytes + ' = mul ' + cntC + ', ' + arrElemStride(elemTy)); c.ins('!' + cntC);
+      const srcp = elemPtrReg(c, base.reg, from, elemTy);
       const dstp = c.fresh('r'); c.ins(dstp + ' = ptr_add ' + out + ', 16');
       c.ins('call @__ts_memcpy(' + dstp + ', ' + srcp + ', ' + bytes + ')');
       c.ins('!' + dstp); c.ins('!' + srcp); c.ins('!' + bytes);
@@ -16311,14 +16372,14 @@ export function arrMethod(c, base, mn, e) {
       });
       const totA = c.fresh('r'); c.ins(totA + ' = load ' + totSlot + '+0 as u64');
       const totB = c.fresh('r'); c.ins(totB + ' = load ' + totSlot + '+0 as u64');
-      const out = allocArrDyn(c, totA, totB);
+      const out = allocArrDyn(c, totA, totB, elemTy);
       const offSlot = c.fresh('s'); c.ins(offSlot + ' = stack_alloc 8');
       c.ins('store ' + offSlot + '+0, 0 as u64');
       const copySeg = (srcReg, srcTy) => {
         const sl = arrLenReg(c, srcReg);
-        const bytes = c.fresh('r'); c.ins(bytes + ' = mul ' + sl + ', 8');
+        const bytes = c.fresh('r'); c.ins(bytes + ' = mul ' + sl + ', ' + arrElemStride(elemTy));
         const off = c.fresh('r'); c.ins(off + ' = load ' + offSlot + '+0 as u64');
-        const dstp = elemPtrReg(c, out, off);
+        const dstp = elemPtrReg(c, out, off, elemTy);
         const srcp = c.fresh('r'); c.ins(srcp + ' = ptr_add ' + srcReg + ', 16');
         c.ins('call @__ts_memcpy(' + dstp + ', ' + srcp + ', ' + bytes + ')');
         c.ins('!' + dstp); c.ins('!' + srcp); c.ins('!' + bytes);
@@ -16334,11 +16395,15 @@ export function arrMethod(c, base, mn, e) {
           if (a.present) c.ins('!' + a.present);
         } else {
           const off = c.fresh('r'); c.ins(off + ' = load ' + offSlot + '+0 as u64');
-          const ep = elemPtrReg(c, out, off);
+          const ep = elemPtrReg(c, out, off, elemTy);
           const cv = c.coerce(a, elemTy);
           c.ins('store ' + ep + '+0, ' + cv.reg + ' as ' + saTy(elemTy));
           c.ins('!' + cv.reg);
-          if (cv.present) c.ins('!' + cv.present);
+          if (elemTy.k === 'opt') {
+            const pr = cv.present || c.constI64(1);
+            c.ins('store ' + ep + '+8, ' + pr + ' as i64');
+            c.ins('!' + pr);
+          } else if (cv.present) c.ins('!' + cv.present);
           c.ins('!' + ep);
           const cur = c.fresh('r'); c.ins(cur + ' = load ' + offSlot + '+0 as u64');
           const nx = c.fresh('r'); c.ins(nx + ' = add ' + cur + ', 1'); c.ins('!' + cur);
@@ -16385,7 +16450,7 @@ export function arrMethod(c, base, mn, e) {
       const retTy = cb.ty.ret;
       if (retTy.k === 'void') throw unsupported('ARRAY_MAP', 'map callback returns void');
       const resTy = arrT(retTy);
-      const out = allocArrDyn(c, arrLenReg(c, base.reg), arrLenReg(c, base.reg));
+      const out = allocArrDyn(c, arrLenReg(c, base.reg), arrLenReg(c, base.reg), retTy);
       const baseSlot = arrBaseSlot(c, base);
       const iSlot = c.fresh('s'); c.ins(iSlot + ' = stack_alloc 8');
       c.ins('store ' + iSlot + '+0, 0 as u64');
@@ -16800,7 +16865,9 @@ export function arrSortInPlace(c, base, cmp) {
   const key = arrIndexRead(c, { reg: base.reg, ty: bt }, bt, { reg: iF, ty: NUM });
   c.ins('store ' + keySlot + '+0, ' + key.reg + ' as ' + saTy(elemTy));
   c.ins('!' + key.reg);
-  if (key.present) c.ins('!' + key.present);
+  const keyPSlot = elemTy.k === 'opt' ? (() => { const s = c.fresh('s'); c.ins(s + ' = stack_alloc 8'); return s; })() : null;
+  if (keyPSlot) { c.ins('store ' + keyPSlot + '+0, ' + (key.present || '1') + ' as i64'); if (key.present) c.ins('!' + key.present); }
+  else if (key.present) c.ins('!' + key.present);
   const jm = c.fresh('r'); c.ins(jm + ' = sub ' + i + ', 1');
   c.ins('store ' + jSlot + '+0, ' + jm + ' as i64');
   c.ins('!' + jm);
@@ -16818,7 +16885,9 @@ export function arrSortInPlace(c, base, cmp) {
   const jF = c.fresh('r'); c.ins(jF + ' = sitofp ' + j + ' as f64');
   const ej = arrIndexRead(c, { reg: base.reg, ty: bt }, bt, { reg: jF, ty: NUM });
   const kv = c.fresh('r'); c.ins(kv + ' = load ' + keySlot + '+0 as ' + saTy(elemTy));
-  const rr = callClosureValues(c, cmp, '0', [ej, { reg: kv, ty: elemTy }]);
+  let kp = null;
+  if (keyPSlot) { kp = c.fresh('r'); c.ins(kp + ' = load ' + keyPSlot + '+0 as i64'); }
+  const rr = callClosureValues(c, cmp, '0', [ej, kp ? { reg: kv, ty: elemTy, present: kp } : { reg: kv, ty: elemTy }]);
   const gt = c.fresh('r'); c.ins(gt + ' = fcmp_gt ' + rr.reg + ', 0.0');
   c.ins('!' + rr.reg);
   const Lsh = c.newLabel('SSH'), Lbrk = c.newLabel('SBR');
@@ -16849,7 +16918,9 @@ export function arrSortInPlace(c, base, cmp) {
   const jpF = c.fresh('r'); c.ins(jpF + ' = sitofp ' + jp + ' as f64');
   c.ins('!' + jp);
   const kv2 = c.fresh('r'); c.ins(kv2 + ' = load ' + keySlot + '+0 as ' + saTy(elemTy));
-  arrIndexWrite(c, { reg: base.reg, ty: bt }, bt, { reg: jpF, ty: NUM }, { reg: kv2, ty: elemTy });
+  let kp2 = null;
+  if (keyPSlot) { kp2 = c.fresh('r'); c.ins(kp2 + ' = load ' + keyPSlot + '+0 as i64'); }
+  arrIndexWrite(c, { reg: base.reg, ty: bt }, bt, { reg: jpF, ty: NUM }, kp2 ? { reg: kv2, ty: elemTy, present: kp2 } : { reg: kv2, ty: elemTy });
   const ic = c.fresh('r'); c.ins(ic + ' = load ' + iSlot + '+0 as u64');
   const inx = c.fresh('r'); c.ins(inx + ' = add ' + ic + ', 1');
   c.ins('!' + ic);
@@ -16885,7 +16956,7 @@ export function arrPush(c, e, arrTy) {
     c.fn.jmp(Lm);
     c.fn.block(Lg);
     const grown = c.fresh('r');
-    c.ins(grown + ' = call @__ts_arr_grow(' + cur0 + ')');
+    c.ins(grown + ' = call @__ts_arr_grow(' + cur0 + ', ' + arrElemStride(arrTy.elem) + ')');
     c.ins('!' + cur0);
     t.write({ reg: grown, ty: arrTy });
     const cur1 = t.read();
@@ -19605,7 +19676,7 @@ export function arrPushVal(c, arrSlot, val, arrTy) {
   c.fn.jmp(Lm);
   c.fn.block(Lg);
   const grown = c.fresh('r');
-  c.ins(grown + ' = call @__ts_arr_grow(' + cur0 + ')');
+  c.ins(grown + ' = call @__ts_arr_grow(' + cur0 + ', ' + arrElemStride(arrTy.elem) + ')');
   c.ins('!' + cur0);
   c.ins('store ' + arrSlot + '+0, ' + grown + ' as ptr');
   c.ins('!' + grown);
