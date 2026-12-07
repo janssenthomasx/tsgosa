@@ -15930,7 +15930,10 @@ export function arrMethod(c, base, mn, e) {
       return base;
     }
     case 'indexOf': case 'includes': {
-      const needle = genExpr(c, e.arguments[0]);
+      let needle = genExpr(c, e.arguments[0]);
+      // (cxxiv-fix) a bare undefined/null has no register (genIdent -> reg null);
+      // materialize it as the element type so the slot store gets a real value.
+      if (needle.reg == null) needle = c.coerce(needle, elemTy);
       const resSlot = c.fresh('s'); c.ins(resSlot + ' = stack_alloc 8');
       c.ins('store ' + resSlot + '+0, -1 as i64');
       const iSlot = c.fresh('s'); c.ins(iSlot + ' = stack_alloc 8');
@@ -16021,7 +16024,10 @@ export function arrMethod(c, base, mn, e) {
     case 'lastIndexOf': {
       if (bt.k !== 'arr') throw unsupported('ARRAY_METHOD_TUPLE', 'lastIndexOf on tuple');
       if (!e.arguments.length) throw unsupported('ARRAY_LASTINDEXOF', 'lastIndexOf() without argument');
-      const needle = genExpr(c, e.arguments[0]);
+      let needle = genExpr(c, e.arguments[0]);
+      // (cxxiv-fix) a bare undefined/null has no register (genIdent -> reg null);
+      // materialize it as the element type so the slot store gets a real value.
+      if (needle.reg == null) needle = c.coerce(needle, elemTy);
       const needleSlot = c.fresh('s'); c.ins(needleSlot + ' = stack_alloc 8');
       c.ins('store ' + needleSlot + '+0, ' + needle.reg + ' as ' + saTyVal(elemTy));
       c.ins('!' + needle.reg);
@@ -16220,7 +16226,9 @@ export function arrMethod(c, base, mn, e) {
     case 'fill': {
       if (bt.k !== 'arr') throw unsupported('ARRAY_METHOD_TUPLE', 'fill on tuple');
       if (!e.arguments.length) throw unsupported('ARRAY_FILL', 'fill() without value');
-      const val = genExpr(c, e.arguments[0]);
+      let val = genExpr(c, e.arguments[0]);
+      // (cxxiv-fix) a bare undefined/null has no register; materialize it.
+      if (val.reg == null) val = c.coerce(val, elemTy);
       const valSlot = c.fresh('s'); c.ins(valSlot + ' = stack_alloc 8');
       c.ins('store ' + valSlot + '+0, ' + val.reg + ' as ' + saTyVal(elemTy));
       c.ins('!' + val.reg);
