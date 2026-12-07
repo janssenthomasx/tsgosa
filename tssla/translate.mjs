@@ -11455,6 +11455,77 @@ export function literalShape(c, e) {
 }
 
 // ---------------- operators ----------------
+// (c4-reopen) the static any-tag of a concretely-typed value, using boxAny's
+// tag table (num:0 str:1 bool:2 null:3 undef:4 arr:5 obj:6 cls:6 fn:7 sym:8
+// enum:0 tup:5); a lit widens to its base first. Returns undefined for
+// any/union/opt/... -- those have no single static tag.
+export function staticAnyTag(ty) {
+  if (!ty) return undefined;
+  if (ty.k === 'lit') ty = ty.base;
+  return { num: 0, str: 1, bool: 2, null: 3, undef: 4, arr: 5, obj: 6, cls: 6, fn: 7, sym: 8, enum: 0, tup: 5 }[ty.k];
+}
+
+// (c4-reopen) switch_local_unbox_dispatch: compare a 16-byte any box
+// (boxReg) against a statically-typed value (typed = {reg, ty}) without
+// taggedEq. Two-stage branch: tag compare first, then payload compare typed
+// by the static tag; the result goes through a slot (taggedEq-style) so the
+// join can branch on it. Consumption discipline (the (cix) lesson): the box
+// pointer is consumed before any branch; tag and payload are loaded together
+// and the payload is consumed once on EACH path before the join (miss path:
+// !payload then jmp join; match path: compare then !payload, store, jmp
+// join). The typed register is likewise consumed on both paths (it may be
+// null for a null/undef case, which matches on tag alone). Emits the final
+// branch to bodyLabel/nextLabel and leaves the current block at nextLabel.
+export function switchUnboxEq(c, boxReg, typed, bodyLabel, nextLabel) {
+  const stag = staticAnyTag(typed.ty);
+  if (stag === undefined) throw unsupported('ANY_ESCAPE', 'switch unbox without a static tag (6-7)');
+  // Result slot, taggedEq-style: the tag-miss path leaves 0 and the
+  // tag-match path stores the payload comparison; the join loads the result
+  // and branches on it. A direct br on the payload comparison would drop
+  // the condition into nextLabel, which the miss path also reaches without
+  // ever creating it (UnknownRegister trap 1007).
+  const resSlot = c.fresh('s'); c.ins(resSlot + ' = stack_alloc 8');
+  c.ins('store ' + resSlot + '+0, 0 as i64');
+  const tag = c.fresh('r'); c.ins(tag + ' = load ' + boxReg + '+0 as i64');
+  const payload = c.fresh('r'); c.ins(payload + ' = load ' + boxReg + '+8 as i64');
+  c.ins('!' + boxReg);
+  const tagEq = c.fresh('r'); c.ins(tagEq + ' = eq ' + tag + ', ' + stag);
+  c.ins('!' + tag);
+  const Lmatch = c.newLabel('SWM'), Lmiss = c.newLabel('SWX'), Ljoin = c.newLabel('SWJ');
+  c.fn.br(tagEq, Lmatch, Lmiss);
+  c.fn.block(Lmiss);
+  c.ins('!' + payload);
+  if (typed.reg) c.ins('!' + typed.reg);
+  c.fn.jmp(Ljoin);
+  c.fn.block(Lmatch);
+  const ok = typed.ty.k === 'lit' ? typed.ty.base.k : typed.ty.k;
+  let cmp;
+  if (ok === 'num' || ok === 'enum') {
+    const a = c.fresh('r'); c.ins(a + ' = bitcast ' + payload + ' as f64');
+    cmp = c.fresh('r'); c.ins(cmp + ' = fcmp_eq ' + a + ', ' + typed.reg);
+    c.ins('!' + a);
+  } else if (ok === 'str') {
+    const a = c.fresh('r'); c.ins(a + ' = bitcast ' + payload + ' as ptr');
+    cmp = c.fresh('r'); c.ins(cmp + ' = call @__ts_str_eq(' + a + ', ' + typed.reg + ')');
+    c.ins('!' + a);
+  } else if (ok === 'null' || ok === 'undef') {
+    cmp = c.constI64(1);
+  } else {
+    cmp = c.fresh('r'); c.ins(cmp + ' = eq ' + payload + ', ' + typed.reg);
+  }
+  c.ins('!' + payload);
+  if (typed.reg) c.ins('!' + typed.reg);
+  const cv = c.fresh('r'); c.ins(cv + ' = zext ' + cmp + ' as i64');
+  c.ins('!' + cmp);
+  c.ins('store ' + resSlot + '+0, ' + cv + ' as i64');
+  c.ins('!' + cv);
+  c.fn.jmp(Ljoin);
+  c.fn.block(Ljoin);
+  const eq = c.fresh('r'); c.ins(eq + ' = load ' + resSlot + '+0 as i64');
+  c.fn.br(eq, bodyLabel, nextLabel);
+  c.fn.block(nextLabel);
+}
+
 export function strictEq(c, l, r, negate) {
   // (P2-4 GAP-W1) widen literal operands to their base kind first: a litT
   // compared against a concrete operand must use value comparison (string
@@ -19142,9 +19213,10 @@ export function genStmt(c, st) {
     }
     case 'SwitchStatement': {
       const disc = genExpr(c, st.discriminant);
-      // (pidx-census) strictEq on a tagged-pair pointer is meaningless
-      // (I08 build trap). Reject; use `as` to narrow the discriminant.
-      if (disc.ty.k === 'any') throw unsupported('ANY_ESCAPE', 'switch on any (6-7)');
+      // (c4-reopen) an any discriminant no longer rejects outright: each
+      // case goes through switch_local_unbox_dispatch (tag + payload, no
+      // taggedEq). A case test without a statically-known tag still rejects
+      // below. Use `as` to narrow if a shape is unsupported.
       const discSlot = c.fresh('s'); c.ins(discSlot + ' = stack_alloc 8');
       c.ins('store ' + discSlot + '+0, ' + disc.reg + ' as ' + saTy(disc.ty));
       c.ins('!' + disc.reg);
@@ -19157,13 +19229,23 @@ export function genStmt(c, st) {
         if (!cs.test) return;
         const dv = c.fresh('r'); c.ins(dv + ' = load ' + discSlot + '+0 as ' + saTy(disc.ty));
         const tv = genExpr(c, cs.test);
-        // (pidx-census) a case test of any type is a tagged-pair pointer;
-        // strictEq on it is meaningless (I09 build trap). Reject.
-        if (tv.ty.k === 'any') throw unsupported('ANY_ESCAPE', 'switch case of any type (6-7)');
-        const eq = strictEq(c, { reg: dv, ty: disc.ty }, tv, false);
-        const Lnext = c.newLabel('SWN');
-        c.fn.br(eq, bodyT[i], Lnext);
-        c.fn.block(Lnext);
+        if (disc.ty.k === 'any') {
+          // I08 shape: the discriminant is the box, the case test is typed.
+          if (tv.ty.k === 'any') throw unsupported('ANY_ESCAPE', 'switch case of any type (6-7)');
+          if (staticAnyTag(tv.ty) === undefined) throw unsupported('ANY_ESCAPE', 'switch case without a static tag (6-7)');
+          const Lnext = c.newLabel('SWN');
+          switchUnboxEq(c, dv, tv, bodyT[i], Lnext);
+        } else if (tv.ty.k === 'any') {
+          // I09 shape: the discriminant is typed, the case test is the box.
+          if (staticAnyTag(disc.ty) === undefined) throw unsupported('ANY_ESCAPE', 'switch case of any type (6-7)');
+          const Lnext = c.newLabel('SWN');
+          switchUnboxEq(c, tv.reg, { reg: dv, ty: disc.ty }, bodyT[i], Lnext);
+        } else {
+          const eq = strictEq(c, { reg: dv, ty: disc.ty }, tv, false);
+          const Lnext = c.newLabel('SWN');
+          c.fn.br(eq, bodyT[i], Lnext);
+          c.fn.block(Lnext);
+        }
       });
       // the default jump belongs to the last test block — emit it BEFORE
       // opening the trampoline blocks (batch 2 fix: after them it landed
