@@ -10090,6 +10090,7 @@ export class Ctx {
     if (val.ty.k === 'enum' && t.k === 'num') return { reg: val.reg, ty: NUM };
     if (val.ty.k === 'num' && t.k === 'enum') return { reg: val.reg, ty: t };
     if (val.ty.k === 'cls' && t.k === 'cls') return { reg: val.reg, ty: t }; // subclass -> base
+    if (val.ty.k === 'cls' && t.k === 'obj') return this.coerceClsToObj(val, t); // (x4) interface view: rebuild, never relabel
     if (val.ty.k === 'obj' && t.k === 'obj') {
       // rebuild in the target layout (field order/presence may differ)
       const out = this.fresh('r');
@@ -10238,6 +10239,63 @@ export class Ctx {
     if (t.k === 'str' && val.ty.k === 'str') return val;
     // fallthrough: accept representation-compatible coercion
     return { reg: val.reg, ty: t };
+  }
+  // (x4) Class instance viewed through an interface (obj) type. The layouts
+  // differ: an instance is [vtable-array-ptr, fields at +8..] with methods
+  // reached as vtable[slot] closure values, while an obj value carries data
+  // and method closure values inline at field offsets. Relabelling the
+  // instance pointer as obj (the old fallthrough) made obj dispatch load the
+  // vtable array as a closure value -- env=vtable[0], vt=vtable[1] (out of
+  // bounds for a one-method class) -- and segfault on any interface method
+  // call, optional-parameter or not. Rebuild an adapter in the target layout
+  // (the obj->obj precedent): data fields copy from their class offsets,
+  // method fields get a trampoline closure whose env is the instance and
+  // which calls the impl with self=instance, so `this` and mutation through
+  // methods stay correct. Known deviation: a direct field write through the
+  // interface view updates the adapter copy, not the instance (registered).
+  coerceClsToObj(val, t) {
+    const ci = findClass(this.fc, val.ty.name);
+    if (!ci) return { reg: val.reg, ty: t };
+    const lay = classLayout(ci);
+    const out = this.fresh('r');
+    this.ins(out + ' = alloc ' + Math.max(8, fieldsSize(t.fields)));
+    t.fields.forEach((tf, ti) => {
+      const off = fieldOffset(t.fields, ti);
+      const key = tf.name != null ? tf.name + ':method' : null;
+      if (tf.ty.k === 'fn' && key && lay.vtIndex.has(key)) {
+        const entry = lay.vt[lay.vtIndex.get(key)];
+        const ownerCi = entry.md.owner ? findClass(this.fc, entry.md.owner) || ci : ci;
+        const tenv = mapChainTenv(ci, ownerCi, classTypeEnv(ci, val.ty));
+        const info = ensureMethod(ownerCi, entry.md, tenv);
+        const tramp = ensureJob({ kind: 'tramp', saName: 'tramp_' + info.saName, fc: this.fc, fnTy: info.fnTy, impl: info.saName });
+        const fv = closureValue(this, tramp, val.reg);
+        this.ins('store ' + out + '+' + off + ', ' + fv.reg + ' as ptr');
+        this.ins('!' + fv.reg);
+        return;
+      }
+      const si = tf.symId != null ? lay.fields.findIndex(f => f.symId === tf.symId) : lay.fields.findIndex(f => f.name === tf.name);
+      if (si >= 0) {
+        const sf = lay.fields[si];
+        const soff = 8 + fieldOffset(lay.fields, si);
+        const fv = this.fresh('r');
+        this.ins(fv + ' = load ' + val.reg + '+' + soff + ' as ' + saTy(fieldInner(sf)));
+        let fp = null;
+        if (fieldIsOpt(sf)) { fp = this.fresh('r'); this.ins(fp + ' = load ' + val.reg + '+' + (soff + 8) + ' as i64'); }
+        const cv = this.coerce({ reg: fv, ty: fieldIsOpt(sf) ? optT(fieldInner(sf)) : sf.ty, present: fp }, fieldIsOpt(tf) ? optT(fieldInner(tf)) : tf.ty);
+        this.ins('store ' + out + '+' + off + ', ' + cv.reg + ' as ' + saTy(fieldInner(tf)));
+        this.ins('!' + cv.reg);
+        if (fieldIsOpt(tf)) { this.ins('store ' + out + '+' + (off + 8) + ', ' + (cv.present || '1') + ' as i64'); if (cv.present) this.ins('!' + cv.present); }
+      } else if (fieldIsOpt(tf)) {
+        const z = zeroValue(this, fieldInner(tf));
+        if (z) { this.ins('store ' + out + '+' + off + ', ' + z.reg + ' as ' + saTy(fieldInner(tf))); this.ins('!' + z.reg); }
+        this.ins('store ' + out + '+' + (off + 8) + ', 0 as i64');
+      } else {
+        const z = zeroValue(this, tf.ty);
+        if (z) { this.ins('store ' + out + '+' + off + ', ' + z.reg + ' as ' + saTy(tf.ty)); this.ins('!' + z.reg); }
+      }
+    });
+    this.ins('!' + val.reg);
+    return { reg: out, ty: t };
   }
   boxAny(val) {
     // (P2-4 GAP-W2) box a literal by its base tag: the tag table has no
@@ -20184,6 +20242,35 @@ export function genVarDecl(c, st) {
 
 // ---------------- function building ----------------
 export function buildFunction(job) {
+  if (job.kind === 'tramp') {
+    // (x4) Interface-adapter trampoline: env carries the class instance;
+    // forward to the method impl with self=instance (the adapter obj the
+    // caller passes as self is discarded).
+    const saParams = ['rt: ptr', 'env: ptr', 'self: ptr'];
+    const argRegs = [];
+    job.fnTy.params.forEach((p, i) => {
+      if (p.rest) { saParams.push('a' + i + ': ptr'); argRegs.push('a' + i); }
+      else if (p.ty.k === 'opt') { saParams.push('a' + i + ': ' + saTy(p.ty.inner)); saParams.push('a' + i + 'p: i64'); argRegs.push('a' + i, 'a' + i + 'p'); }
+      else { saParams.push('a' + i + ': ' + saTy(p.ty)); argRegs.push('a' + i); }
+    });
+    const retTy = job.fnTy.ret;
+    const saRet = !retTy || retTy.k === 'void' ? 'void' : (retTy.k === 'opt' ? 'ptr' : saTy(retTy));
+    const fn = new Fn(job.saName, saParams, saRet);
+    fn.block('L_ENTRY');
+    const callArgs = ['rt', '0', 'env', ...argRegs].join(', ');
+    if (saRet === 'void') {
+      fn.ins('call @' + job.impl + '(' + callArgs + ')');
+      fn.ins('!rt'); fn.ins('!env'); fn.ins('!self');
+      for (const r of argRegs) fn.ins('!' + r);
+      fn.ins('return');
+    } else {
+      fn.ins('res = call @' + job.impl + '(' + callArgs + ')');
+      fn.ins('!rt'); fn.ins('!env'); fn.ins('!self');
+      for (const r of argRegs) fn.ins('!' + r);
+      fn.ins('return res');
+    }
+    return fn.render();
+  }
   let node = null, fnTy = job.fnTy, fnKind = job.kind, ci = job.ci || null, md = job.md || null;
   if (job.kind === 'fn') {
     node = job.fd.impl ? job.fd.impl.node : null;

@@ -330,10 +330,13 @@ function mapIntersection(tj, ctx) {
 }
 
 // A call signature -> fnT. Drops the `this` parameter (frozen fnT params
-// never include it); optional params whose mapped type is optT unwrap to the
-// inner type (the opt flag already carries it — mirrors the frozen annotation
-// path where `b?: string` types as STR with opt:true, not optT(STR)); rest
-// params follow paramFromNode (non-array rest wraps in arrT, tp rest sets
+// never include it); optional params mirror paramFromNode after (cxxx): the
+// declared type wraps as optT so the present ABI activates at call sites
+// (sentinelArg/coerceArg/carriedSig key on ty.k === 'opt'). Unwrapping to
+// the inner type here (the pre-cxxx mirror) left bridge-typed dispatch (x4:
+// interface receiver) passing a bare sentinel with no present argument
+// against an impl expecting (payload, present) -- segfault. Rest params
+// follow paramFromNode (non-array rest wraps in arrT, tp rest sets
 // restArr). `def` is not in TypeJson and is always null here.
 function mapFnSig(sig, ctx) {
   if (!sig || !Array.isArray(sig.params) || !sig.returnType) throw unmapped('call signature without params/returnType');
@@ -346,7 +349,7 @@ function mapFnSig(sig, ctx) {
       if (ty.k === 'tp') restArr = true; // annotation IS the array type (e.g. ...items: T)
       else ty = arrT(ty);
     }
-    if (p.optional && ty.k === 'opt') ty = ty.inner;
+    if (p.optional && !p.rest && ty.k !== 'opt' && ty.k !== 'any') ty = optT(ty); // (x4) mirror paramFromNode opt wrap
     params.push({ name: p.name, ty, opt: !!p.optional, def: null, rest: !!p.rest, restArr });
   }
   return fnT(params, mapTsrsType(sig.returnType, ctx));
