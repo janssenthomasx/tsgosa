@@ -10058,8 +10058,17 @@ export class Ctx {
         const b = this.fresh('r');
         this.ins(b + ' = alloc 16');
         this.ins('store ' + b + '+0, ' + idx + ' as i64');
-        this.ins('store ' + b + '+8, ' + payload.reg + ' as ' + saTy(payload.ty));
-        this.ins('!' + payload.reg);
+        // (d28-union-null) null/undef literals carry reg=null; storing it
+        // verbatim wrote the string 'null' into IR as a register name
+        // (TRAP 1007). Mirror boxAny: payload slot gets immediate 0,
+        // discrimination is by tag and the payload is never read.
+        if (payload.ty.k === 'null' || payload.ty.k === 'undef') {
+          this.ins('store ' + b + '+8, 0 as i64');
+          if (payload.reg) this.ins('!' + payload.reg);
+        } else {
+          this.ins('store ' + b + '+8, ' + payload.reg + ' as ' + saTy(payload.ty));
+          this.ins('!' + payload.reg);
+        }
         return { reg: b, ty: t };
       }
     }
@@ -11934,8 +11943,15 @@ function boxForEq(c, v, targetTy) {
       const b = c.fresh('r');
       c.ins(b + ' = alloc 16');
       c.ins('store ' + b + '+0, ' + idx + ' as i64');
-      c.ins('store ' + b + '+8, ' + v.reg + ' as ' + saTy(v.ty));
-      c.ins('!' + v.reg);
+      // (d28-union-null) same null/undef payload rule as union coerce:
+      // reg=null must not reach IR (u === null boxes the null literal).
+      if (v.ty.k === 'null' || v.ty.k === 'undef') {
+        c.ins('store ' + b + '+8, 0 as i64');
+        if (v.reg) c.ins('!' + v.reg);
+      } else {
+        c.ins('store ' + b + '+8, ' + v.reg + ' as ' + saTy(v.ty));
+        c.ins('!' + v.reg);
+      }
       return b;
     }
   }
