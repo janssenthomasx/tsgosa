@@ -18093,7 +18093,13 @@ export function genObjectLiteral(c, e, hintObjTy) {
     if (hintObjTy.fields.every(hf => own.has(hf.name != null ? 'n:' + hf.name : 's:' + hf.symId))) {
       const merged = hintObjTy.fields.map(hf => {
         const of = own.get(hf.name != null ? 'n:' + hf.name : 's:' + hf.symId);
-        const ty = (hf.ty && hf.ty.k === 'fn' && of.ty && of.ty.k === 'fn') ? mergeFnTypes(of.ty, hf.ty) : (of.ty && of.ty.k !== 'any' ? of.ty : hf.ty);
+        // (d28-union-null) a null/undef literal field must not override a
+        // differing hint type: {v:null} against {v:number|string|null}
+        // kept ty=null, coerce(null,null) returned reg=null and the field
+        // store wrote 'null' into IR. The hint type routes the value
+        // through union coerce instead.
+        const litNullish = of.ty && (of.ty.k === 'null' || of.ty.k === 'undef') && hf.ty && hf.ty.k !== of.ty.k;
+        const ty = (hf.ty && hf.ty.k === 'fn' && of.ty && of.ty.k === 'fn') ? mergeFnTypes(of.ty, hf.ty) : (of.ty && of.ty.k !== 'any' && !litNullish ? of.ty : hf.ty);
         return { ...hf, ty, kind: hf.kind || of.kind };
       });
       shape = objT(merged, shape.lits);
