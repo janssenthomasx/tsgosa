@@ -352,6 +352,46 @@ function arrElemCrossesBoxedBoundary(a, b) {
   return a.k === 'any' || a.k === 'union' || a.k === 'opt' || b.k === 'any' || b.k === 'union' || b.k === 'opt';
 }
 
+// (d29-fix, B caliber; vote Jev 0.97 / second voter 0.78) An array element
+// type change is only provable when the target element type can HOLD every
+// source member: (number|string)[] as number[] rebuilt by blind-bitcasting
+// string payload pointers as f64 (denormal ~0, silent). Containment is
+// checked in coerce's arr->arr branch so `as`, assignment, argument and
+// nested deep rebuild all reject the same shape loudly (ANY_ESCAPE).
+// Rules: union source needs every member held by the target (string target
+// keeps the (cxxix) tag-dispatch conversion for scalar members); opt source
+// absence is held only by a string target (present-tristate dispatch in
+// rebuildArrayElems converts absence to "null"/"undefined"); any source
+// keeps the explicit unsafe gate; concrete scalar cross-kind
+// relabels reject (str[]->num[] silent, num[]->str[] segfault); complex
+// pairs (cls/obj/fn/dict/...) keep their existing behaviour.
+function scalarKind(t) { const b = t.k === 'lit' && t.base ? t.base : t; return b.k === 'enum' ? 'num' : b.k; }
+function arrElemContained(a, b) {
+  if (typeKey(a) === typeKey(b)) return true;
+  if (a.k === 'arr' && b.k === 'arr') return arrElemContained(a.elem, b.elem);
+  if (b.k === 'any') return a.k !== 'union' && a.k !== 'opt' && a.k !== 'any';
+  // any source keeps the explicit unsafe gate (6-7): rejecting any[]
+  // narrowing flipped 4 oracle items (C05/C07/E03/F04 genuine any[]->num[]
+  // flows); JEV re-vote with that evidence keep_any_gate 0.91/0.92.
+  if (a.k === 'any') return true;
+  if (a.k === 'union') {
+    if (b.k === 'str') return a.opts.every(o => ['str', 'num', 'bool', 'null', 'undef'].includes(scalarKind(o)));
+    if (b.k === 'union' || b.k === 'opt') return false;
+    return ['num', 'str', 'bool', 'null', 'undef', 'lit'].includes(b.k) && a.opts.every(o => scalarKind(o) === scalarKind(b));
+  }
+  if (a.k === 'opt') {
+    if (b.k === 'opt') return scalarKind(a.inner) === scalarKind(b.inner);
+    if (b.k === 'str') return ['str', 'num', 'bool', 'null', 'undef'].includes(scalarKind(a.inner));
+    return false;
+  }
+  if (b.k === 'union') return unionOptIndex(b, a) >= 0;
+  if (b.k === 'opt') return scalarKind(a) === scalarKind(b.inner);
+  const ka = scalarKind(a), kb = scalarKind(b);
+  const isScalar = k => k === 'num' || k === 'str' || k === 'bool' || k === 'null' || k === 'undef';
+  if (isScalar(ka) || isScalar(kb)) return ka === kb;
+  return true;
+}
+
 export function substType(t, map) { return substTypeR(t, map, new Map()); }
 function substTypeR(t, map, seen) {
   if (!t) return t;
@@ -10284,6 +10324,10 @@ export class Ctx {
       // on ===, d29-widen-eq). The guard now covers union/opt on either
       // side (arrElemCrossesBoxedBoundary); TSAsExpression routes the
       // same shapes here.
+      // (d29-fix, B caliber) Reject element changes the target cannot hold
+      // before any rebuild/relabel: the rebuild blind-bitcasts uncontained
+      // members and the relabel misreads concrete cross-kind slots.
+      if (typeKey(val.ty.elem) !== typeKey(t.elem) && !arrElemContained(val.ty.elem, t.elem)) throw unsupported('ANY_ESCAPE', 'array element type ' + typeKey(val.ty.elem) + ' cannot be held by ' + typeKey(t.elem) + ' (d29 B caliber, 6-7)');
       if (typeKey(val.ty.elem) !== typeKey(t.elem) && arrElemCrossesBoxedBoundary(val.ty.elem, t.elem)) {
         if (val.ty.elem.k === 'arr' && t.elem.k === 'arr') {
           // (cxxix-fix, deep; Jev deep_rebuild 0.88/0.90) Both element types
@@ -10643,23 +10687,46 @@ export class Ctx {
           }
         });
       }
+    } else if (isStr && srcOpt) {
+      // (cxxix-fix, conversion; d29-fix absent dispatch) An opt source has
+      // no box tag; the inner type is statically known, so the present
+      // conversion is a static choice: a string inner is kept, a
+      // number/bool inner is converted with c.toStr. Absence must dispatch
+      // on the present tristate (1 present / 0 undefined / 2 null): the old
+      // code converted the zero payload (opt(num) absence printed 0,
+      // opt(str) absence bitcast 0 as a string pointer and segfaulted).
+      const pres = this.fresh('r'); this.ins(pres + ' = load ' + sp + '+8 as i64');
+      const has = this.fresh('r'); this.ins(has + ' = eq ' + pres + ', 1');
+      const Lpres = this.newLabel('RSP'), Labs = this.newLabel('RSA');
+      this.fn.br(has, Lpres, Labs);
+      this.fn.block(Lpres);
+      this.ins('!' + pres);
+      const innerTy = val.ty.elem.inner;
+      const ik = innerTy.k === 'lit' && innerTy.base ? innerTy.base.k : innerTy.k;
+      let conv;
+      if (ik === 'str') { conv = this.fresh('r'); this.ins(conv + ' = bitcast ' + pay + ' as ptr'); }
+      else if (ik === 'num' || ik === 'enum') { const f = this.fresh('r'); this.ins(f + ' = bitcast ' + pay + ' as f64'); conv = this.toStr({ reg: f, ty: NUM }).reg; }
+      else if (ik === 'bool') { conv = this.toStr({ reg: pay, ty: BOOL }).reg; }
+      else { conv = this.litStr('').reg; }
+      this.ins('store ' + dp + '+0, ' + conv + ' as ptr');
+      if (conv !== pay) this.ins('!' + conv);
+      this.fn.jmp(Linc);
+      this.fn.block(Labs);
+      const isNull = this.fresh('r'); this.ins(isNull + ' = eq ' + pres + ', 2');
+      this.ins('!' + pres);
+      const Lnull = this.newLabel('RSN2'), Lund = this.newLabel('RSU2');
+      this.fn.br(isNull, Lnull, Lund);
+      this.fn.block(Lnull);
+      const ns = this.litStr('null');
+      this.ins('store ' + dp + '+0, ' + ns.reg + ' as ptr'); this.ins('!' + ns.reg);
+      this.fn.jmp(Linc);
+      this.fn.block(Lund);
+      const us = this.litStr('undefined');
+      this.ins('store ' + dp + '+0, ' + us.reg + ' as ptr'); this.ins('!' + us.reg);
+      this.fn.jmp(Linc);
     } else {
       let conv;
-      if (isStr && srcOpt) {
-        // (cxxix-fix, conversion) An opt source has no box tag; the inner
-        // type is statically known, so the conversion is a static choice:
-        // a string inner is kept, a number/bool/null/undef inner is
-        // converted with c.toStr, anything else falls back to ''.
-        const innerTy = val.ty.elem.inner;
-        const ik = innerTy.k === 'lit' && innerTy.base ? innerTy.base.k : innerTy.k;
-        if (ik === 'str') { conv = this.fresh('r'); this.ins(conv + ' = bitcast ' + pay + ' as ptr'); }
-        else if (ik === 'num' || ik === 'enum') { const f = this.fresh('r'); this.ins(f + ' = bitcast ' + pay + ' as f64'); conv = this.toStr({ reg: f, ty: NUM }).reg; }
-        else if (ik === 'bool') { conv = this.toStr({ reg: pay, ty: BOOL }).reg; }
-        else if (ik === 'null') { conv = this.toStr({ reg: null, ty: NULLT }).reg; }
-        else if (ik === 'undef') { conv = this.toStr({ reg: null, ty: UNDEF }).reg; }
-        else { conv = this.litStr('').reg; }
-      }
-      else if (isNum) { conv = this.fresh('r'); this.ins(conv + ' = bitcast ' + pay + ' as f64'); }
+      if (isNum) { conv = this.fresh('r'); this.ins(conv + ' = bitcast ' + pay + ' as f64'); }
       else if (isBool) { conv = pay; }
       else if (isNullish) { conv = this.constI64(0); }
       else { conv = this.fresh('r'); this.ins(conv + ' = bitcast ' + pay + ' as ptr'); }
@@ -11711,7 +11778,11 @@ export function genExpr(c, e) {
       // scalar->union `as` fell through to the relabel below (p43 reads
       // back 0, d29-widen-eq segfaults). Same condition as coerce's
       // arr->arr branch (arrElemCrossesBoxedBoundary).
-      if (v.ty.k === 'arr' && target.k === 'arr' && typeKey(v.ty.elem) !== typeKey(target.elem) && arrElemCrossesBoxedBoundary(v.ty.elem, target.elem)) return c.coerce(v, target);
+      // (d29-fix) A concrete cross-kind elem change (str[] as num[]) crosses
+      // no boxed boundary but the relabel still misreads slots; route
+      // uncontained elem changes through coerce too, where the B-caliber
+      // containment check rejects them.
+      if (v.ty.k === 'arr' && target.k === 'arr' && typeKey(v.ty.elem) !== typeKey(target.elem) && (arrElemCrossesBoxedBoundary(v.ty.elem, target.elem) || !arrElemContained(v.ty.elem, target.elem))) return c.coerce(v, target);
       // (ciii-fix, DEF-TSA-AS-DICT-SEGFAULT) An `as` from a plain object to
       // a Record is NOT a relabel: the struct layout is not a dict header,
       // so relabelling hands __ts_dict_get a struct pointer and it
