@@ -376,7 +376,11 @@ function arrElemContained(a, b) {
   if (a.k === 'any') return true;
   if (a.k === 'union') {
     if (b.k === 'str') return a.opts.every(o => ['str', 'num', 'bool', 'null', 'undef'].includes(scalarKind(o)));
-    if (b.k === 'union' || b.k === 'opt') return false;
+    // (union-remap) union element into a union element is held when every
+    // source member maps into the target union; the per-element rebuild
+    // then remaps each box's tag (coerce union->union dispatch).
+    if (b.k === 'union') return a.opts.every(o => unionOptIndex(b, o.k === 'lit' && o.base ? o.base : o) >= 0);
+    if (b.k === 'opt') return false;
     return ['num', 'str', 'bool', 'null', 'undef', 'lit'].includes(b.k) && a.opts.every(o => scalarKind(o) === scalarKind(b));
   }
   if (a.k === 'opt') {
@@ -10227,8 +10231,21 @@ export class Ctx {
       // null), so a union with BOTH null and undefined members boxes the
       // absent kind the value actually carries; the previous loud reject
       // for that shape is lifted.
-      const innerIdx = unionOptIndex(t, val.ty.inner);
-      if (innerIdx < 0) throw unsupported('UNION_COERCE', 'no union opt for ' + val.ty.inner.k);
+      // (union-remap) The mapper folds number|string|null to
+      // opt(union<number,string>) but null|string|number stays a plain
+      // union, so an opt value whose inner is itself a union reaches
+      // here: present re-coerces the inner union into the target (tag
+      // dispatch below), absent boxes the null/undef member as before.
+      // Validate every inner member maps; unmappable rejects loudly.
+      if (val.ty.inner.k === 'union') {
+        for (const o of val.ty.inner.opts) {
+          const m = o.k === 'lit' && o.base ? o.base : o;
+          if (unionOptIndex(t, m) < 0) throw unsupported('UNION_COERCE', 'no union opt for ' + m.k);
+        }
+      } else {
+        const innerIdx = unionOptIndex(t, val.ty.inner);
+        if (innerIdx < 0) throw unsupported('UNION_COERCE', 'no union opt for ' + val.ty.inner.k);
+      }
       const nullIdx = t.opts.findIndex(o => o.k === 'null');
       const undefIdx = t.opts.findIndex(o => o.k === 'undef');
       const absentIdx = nullIdx >= 0 ? nullIdx : undefIdx;
@@ -10273,6 +10290,51 @@ export class Ctx {
       // present assumed (narrowed by user logic); drop present flag
       if (val.present) this.ins('!' + val.present);
       return { reg: val.reg, ty: val.ty.inner };
+    }
+    if (val.ty.k === 'union' && t.k === 'union') {
+      // (union-remap, JEV dispatch_rebox 0.88/0.84) A union value into a
+      // different union (reorder / superset / join type into a wider
+      // declared union: c ? "hi" : 5 into number|string|null, c && 5 into
+      // number|false) was a loud UNION_COERCE reject -- unionOptIndex has
+      // no member for a union. The runtime tag remap is well-defined:
+      // dispatch on the source tag, load the member payload, and re-coerce
+      // it into the target union, which reboxes under the target member
+      // index and performs any payload conversion (arr<any> member into
+      // arr<concrete>, lit into base). Every source member must map into
+      // the target first; an unmappable member (narrowing) rejects loudly
+      // UNION_COERCE (JEV reject_union_coerce 0.93), never a silent
+      // misread. The last member is the dispatch else-arm: tags only ever
+      // come from our own boxing, so no out-of-range tag can occur.
+      const srcOpts = val.ty.opts;
+      for (const o of srcOpts) {
+        const m = o.k === 'lit' && o.base ? o.base : o;
+        if (unionOptIndex(t, m) < 0) throw unsupported('UNION_COERCE', 'no union opt for ' + m.k);
+      }
+      const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+      const tag = this.fresh('r'); this.ins(tag + ' = load ' + val.reg + '+0 as i64');
+      const Le = this.newLabel('URE');
+      srcOpts.forEach((o, i) => {
+        const m = o.k === 'lit' && o.base ? o.base : o;
+        const isLast = i === srcOpts.length - 1;
+        let Lnext = null;
+        if (!isLast) {
+          const eq = this.fresh('r'); this.ins(eq + ' = eq ' + tag + ', ' + i);
+          const Lcase = this.newLabel('URC'); Lnext = this.newLabel('URN');
+          this.fn.br(eq, Lcase, Lnext);
+          this.fn.block(Lcase);
+        }
+        let mv;
+        if (m.k === 'null' || m.k === 'undef') mv = { reg: null, ty: m };
+        else { const pay = this.fresh('r'); this.ins(pay + ' = load ' + val.reg + '+8 as ' + saTy(m)); mv = { reg: pay, ty: m }; }
+        this.ins('!' + tag); this.ins('!' + val.reg);
+        const bv = this.coerce(mv, t);
+        this.ins('store ' + slot + '+0, ' + bv.reg + ' as ptr'); this.ins('!' + bv.reg);
+        this.fn.jmp(Le);
+        if (Lnext) this.fn.block(Lnext);
+      });
+      this.fn.block(Le);
+      const out = this.fresh('r'); this.ins(out + ' = load ' + slot + '+0 as ptr');
+      return { reg: out, ty: t };
     }
     if (t.k === 'union') {
       let idx = unionOptIndex(t, val.ty);
@@ -10398,6 +10460,17 @@ export class Ctx {
           // inner arrays in the source layout while the target promises
           // the other layout. Rebuild each inner array by recursively
           // coercing it to the target inner element type.
+          return this.rebuildNestedArrayElems(val, t.elem);
+        }
+        if (val.ty.elem.k === 'union' && t.elem.k === 'union') {
+          // (union-remap, JEV include_arr_elem 0.95) Union element into a
+          // different union element ((number|string)[] as
+          // (string|number|null)[]): slots are box pointers on both sides,
+          // so rebuild per element through coerce union->union, which
+          // remaps each box's tag. arrElemContained above already verified
+          // every source member maps into the target union.
+          // rebuildNestedArrayElems has exactly the slot mechanics needed
+          // (load ptr slot, coerce, store ptr slot).
           return this.rebuildNestedArrayElems(val, t.elem);
         }
         if (val.ty.elem.k === 'any' || val.ty.elem.k === 'union') {
@@ -11856,6 +11929,12 @@ export function genExpr(c, e) {
       // DICT_LITERAL reject -- they belong to the separate three-part
       // Record fix, not to (ciii).
       if (v.ty.k === 'obj' && target.k === 'dict') return c.coerce(v, target, { asRebuild: true });
+      // (union-remap) A union->union `as` is NOT a relabel either: member
+      // tag indices differ between the two unions, so relabelling misreads
+      // the payload under the wrong member (narrowing as printed nothing,
+      // silent). Route through coerce's union->union tag dispatch;
+      // unmappable members reject UNION_COERCE there.
+      if (v.ty.k === 'union' && target.k === 'union' && typeKey(v.ty) !== typeKey(target)) return c.coerce(v, target);
       return { reg: v.reg, ty: target, present: v.present, borrow: v.borrow };
     }
     case 'TSSatisfiesExpression': {
@@ -12244,6 +12323,18 @@ export function strictEq(c, l, r, negate) {
   return finish(out);
 }
 export function taggedEq(c, l, r) {
+  // (union-remap) Two unions with different member order/width carry
+  // different tag indices for the same member, so raw tag comparison
+  // would call equal values unequal. Remap one side into the other's
+  // union first (coerce tag dispatch), preferring the direction where
+  // every member maps (narrower into wider); if neither direction maps
+  // fully, coerce r into l and let it reject loudly.
+  if (l.ty.k === 'union' && r.ty.k === 'union' && typeKey(l.ty) !== typeKey(r.ty)) {
+    const maps = (src, dst) => src.opts.every(o => unionOptIndex(dst, o.k === 'lit' && o.base ? o.base : o) >= 0);
+    if (maps(r.ty, l.ty)) r = c.coerce(r, l.ty);
+    else if (maps(l.ty, r.ty)) l = c.coerce(l, r.ty);
+    else r = c.coerce(r, l.ty);
+  }
   // equality for union/any tagged values; concrete side gets boxed first
   if (l.ty.k !== 'union' && l.ty.k !== 'any') l = { reg: boxForEq(c, l, r.ty), ty: r.ty };
   if (r.ty.k !== 'union' && r.ty.k !== 'any') r = { reg: boxForEq(c, r, l.ty), ty: l.ty };
