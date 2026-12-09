@@ -1397,11 +1397,42 @@ export function classViewPad(ci) {
       const rt = d && d.resolved;
       if (!rt || rt.k !== 'obj') continue;
       if (!rt.fields.some(f => f.ty.k !== 'fn')) continue;
-      pad = Math.max(pad, fieldsSize(rt.fields) - base);
+      // (x4-residual) Uniform-delta view: the view base shifts by
+      // delta = classOff - ifaceOff (subset interfaces), so the view end
+      // is 8 + delta + viewSize, not 8 + viewSize. Non-uniform/accessor
+      // shapes reject at coerce and need no pad.
+      let delta = null, ok = true;
+      for (let ti = 0; ti < rt.fields.length && ok; ti++) {
+        const tf = rt.fields[ti];
+        if (tf.ty.k === 'fn') continue;
+        const si = lay.fields.findIndex(f => f.name === tf.name);
+        if (si < 0) { ok = false; break; }
+        const dd = fieldOffset(lay.fields, si) - fieldOffset(rt.fields, ti);
+        if (delta === null) delta = dd;
+        else if (dd !== delta) ok = false;
+      }
+      if (!ok || delta === null) continue;
+      pad = Math.max(pad, 8 + delta + fieldsSize(rt.fields) - (8 + base));
     }
   }
   ci._viewPad = Math.max(0, pad);
   return ci._viewPad;
+}
+// (x4-residual) True when some registered class extends ci (transitively):
+// a cls->obj method trampoline that direct-calls the static impl would
+// bypass a subclass override (dual-impl silent wrong dispatch), so such
+// trampolines dispatch virtually through the instance vtable slot.
+export function classHasSubclass(ci) {
+  for (const cand of G.classes.values()) {
+    let cur = cand.superName ? (cand.fc.classes.get(cand.superName) || G.classes.get(cand.superName)) : null;
+    const seen = new Set();
+    while (cur && !seen.has(cur.name)) {
+      if (cur.name === ci.name) return true;
+      seen.add(cur.name);
+      cur = cur.superName ? (cur.fc.classes.get(cur.superName) || G.classes.get(cur.superName)) : null;
+    }
+  }
+  return false;
 }
 
 // ---------------- SA emitter ----------------
@@ -10563,6 +10594,18 @@ export class Ctx {
     // fallthrough: accept representation-compatible coercion
     return { reg: val.reg, ty: t };
   }
+  // (x4-residual) Method trampoline for a cls->obj adapter/view. When the
+  // static class has subclasses, dispatch virtually through the instance
+  // vtable slot: direct-calling the static impl bypasses overrides
+  // (base-typed view of a subclass instance ran the base impl, silent).
+  // Leaf classes keep the direct trampoline (emission unchanged).
+  ifaceTrampJob(ci, lay, key, info) {
+    if (classHasSubclass(ci)) {
+      const slot = lay.vtIndex.get(key);
+      return ensureJob({ kind: 'tramp', saName: 'trampv_' + slot + '_' + info.saName, fc: this.fc, fnTy: info.fnTy, impl: info.saName, vslot: slot });
+    }
+    return ensureJob({ kind: 'tramp', saName: 'tramp_' + info.saName, fc: this.fc, fnTy: info.fnTy, impl: info.saName });
+  }
   // (x4) Class instance viewed through an interface (obj) type. The layouts
   // differ: an instance is [vtable-array-ptr, fields at +8..] with methods
   // reached as vtable[slot] closure values, while an obj value carries data
@@ -10591,60 +10634,88 @@ export class Ctx {
     if (!ci) return { reg: val.reg, ty: t };
     const lay = classLayout(ci);
     if (t.fields.some(f => f.ty.k !== 'fn')) {
+      // (x4-residual) Uniform-delta embedded view (JEV uniform_delta_view
+      // 1.0): subset interfaces (extra leading class fields) shift the
+      // view base by delta = classOff - ifaceOff, constant across data
+      // fields, so data slots still ARE the class field slots. Shapes
+      // with no sound view reject loudly instead of the copy adapter's
+      // silent write-loss (JEV reject_nonuniform / reject_accessor /
+      // reject_extends_ineligible): accessor-backed data fields (no
+      // storage slot), non-uniform deltas (reorder), method slots that
+      // would land on the vtable or class storage (iface-extends
+      // own-first bridge order). Copy fallback remains only where it is
+      // still sound or name-set-pinned: method-slot claim conflicts
+      // (dual-interface clash), opt/type mismatch conversion, missing
+      // fields, and view overflow (structural interface without an
+      // implements clause to size the pad; registered).
       const viewSize = fieldsSize(t.fields);
       const allocFields = Math.max(8, fieldsSize(lay.fields)) + classViewPad(ci);
-      let eligible = viewSize <= allocFields;
-      const methodSlots = [];
-      if (eligible) {
-        for (let ti = 0; ti < t.fields.length && eligible; ti++) {
-          const tf = t.fields[ti];
-          const off = fieldOffset(t.fields, ti);
-          const key = tf.name != null ? tf.name + ':method' : null;
-          if (tf.ty.k === 'fn' && key && lay.vtIndex.has(key)) {
-            // (x4-iface-write) Two interface views of one instance share the
-            // view region: I1 { v; inc() } and I2 { v; dec() } both place
-            // their method slot at +8, so the second coerce would overwrite
-            // the first view's trampoline and c1.inc() would call dec.
-            // First (class, offset) claim wins at translate time; a
-            // conflicting coerce falls back to the copy adapter.
-            if (!G.viewMethodSlots) G.viewMethodSlots = new Map();
-            const claim = G.viewMethodSlots.get(ci.name + ':' + off);
-            if (claim && claim !== key) { eligible = false; break; }
-            for (let i = 0; i < lay.fields.length; i++) {
-              const soff = fieldOffset(lay.fields, i);
-              const ssize = fieldIsOpt(lay.fields[i]) ? 16 : 8;
-              if (off < soff + ssize && soff < off + 8) { eligible = false; break; }
-            }
-            if (eligible) methodSlots.push({ tf, off, key });
-            continue;
-          }
-          if (tf.symId != null || tf.kind === 'get' || tf.kind === 'set') { eligible = false; break; }
-          const si = lay.fields.findIndex(f => f.name === tf.name);
-          if (si < 0) { eligible = false; break; }
-          const sf = lay.fields[si];
-          if (fieldOffset(lay.fields, si) !== off) { eligible = false; break; }
-          if (fieldIsOpt(sf) !== fieldIsOpt(tf)) { eligible = false; break; }
-          let sty = substFieldTy(this, ci, val.ty, sf);
-          if (sty.k === 'opt') sty = sty.inner;
-          if (typeKey(sty) !== typeKey(fieldInner(tf))) { eligible = false; break; }
+      let delta = null, copyOnly = false;
+      const methodFields = [];
+      for (let ti = 0; ti < t.fields.length; ti++) {
+        const tf = t.fields[ti];
+        const off = fieldOffset(t.fields, ti);
+        const key = tf.name != null ? tf.name + ':method' : null;
+        if (tf.ty.k === 'fn' && key && lay.vtIndex.has(key)) { methodFields.push({ tf, off, key }); continue; }
+        if (tf.symId != null || tf.kind === 'get' || tf.kind === 'set') { copyOnly = true; continue; }
+        const si = lay.fields.findIndex(f => f.name === tf.name);
+        if (si < 0) {
+          if (tf.name != null && (lay.vtIndex.has(tf.name + ':get') || lay.vtIndex.has(tf.name + ':set')))
+            throw unsupported('IFACE_ACCESSOR', 'interface data field ' + tf.name + ' is accessor-backed on ' + ci.name);
+          copyOnly = true; continue;
         }
+        const sf = lay.fields[si];
+        if (fieldIsOpt(sf) !== fieldIsOpt(tf)) { copyOnly = true; continue; }
+        let sty = substFieldTy(this, ci, val.ty, sf);
+        if (sty.k === 'opt') sty = sty.inner;
+        if (typeKey(sty) !== typeKey(fieldInner(tf))) { copyOnly = true; continue; }
+        const dd = fieldOffset(lay.fields, si) - off;
+        if (delta === null) delta = dd;
+        else if (dd !== delta)
+          throw unsupported('IFACE_REORDER', 'interface data fields reorder against ' + ci.name + ' layout');
       }
-      if (eligible) {
-        for (const ms of methodSlots) G.viewMethodSlots.set(ci.name + ':' + ms.off, ms.key);
-        for (const ms of methodSlots) {
-          const entry = lay.vt[lay.vtIndex.get(ms.key)];
-          const ownerCi = entry.md.owner ? findClass(this.fc, entry.md.owner) || ci : ci;
-          const tenv = mapChainTenv(ci, ownerCi, classTypeEnv(ci, val.ty));
-          const info = ensureMethod(ownerCi, entry.md, tenv);
-          const tramp = ensureJob({ kind: 'tramp', saName: 'tramp_' + info.saName, fc: this.fc, fnTy: info.fnTy, impl: info.saName });
-          const fv = closureValue(this, tramp, val.reg);
-          this.ins('store ' + val.reg + '+' + (8 + ms.off) + ', ' + fv.reg + ' as ptr');
-          this.ins('!' + fv.reg);
+      if (!copyOnly && delta !== null) {
+        const viewBase = 8 + delta;
+        if (viewBase < 0)
+          throw unsupported('IFACE_VIEW', 'interface view base before ' + ci.name + ' instance');
+        const methodSlots = [];
+        let eligible = viewBase + viewSize <= 8 + allocFields;
+        for (const mf of methodFields) {
+          const abs = viewBase + mf.off;
+          if (abs < 8)
+            throw unsupported('IFACE_VIEW', 'interface method slot on ' + ci.name + ' vtable (extends bridge order)');
+          for (let i = 0; i < lay.fields.length; i++) {
+            const soff = 8 + fieldOffset(lay.fields, i);
+            const ssize = fieldIsOpt(lay.fields[i]) ? 16 : 8;
+            if (abs < soff + ssize && soff < abs + 8)
+              throw unsupported('IFACE_VIEW', 'interface method slot overlaps ' + ci.name + ' storage');
+          }
+          // (x4-iface-write) Two interface views of one instance share the
+          // view region: first (class, absolute offset) claim wins at
+          // translate time; a conflicting coerce falls back to the copy
+          // adapter (name-set-pinned OK shape).
+          if (!G.viewMethodSlots) G.viewMethodSlots = new Map();
+          const claim = G.viewMethodSlots.get(ci.name + ':' + abs);
+          if (claim && claim !== mf.key) eligible = false;
+          methodSlots.push({ ...mf, abs });
         }
-        const view = this.fresh('r');
-        this.ins(view + ' = ptr_add ' + val.reg + ', 8');
-        this.ins('!' + val.reg);
-        return { reg: view, ty: t };
+        if (eligible) {
+          for (const ms of methodSlots) G.viewMethodSlots.set(ci.name + ':' + ms.abs, ms.key);
+          for (const ms of methodSlots) {
+            const entry = lay.vt[lay.vtIndex.get(ms.key)];
+            const ownerCi = entry.md.owner ? findClass(this.fc, entry.md.owner) || ci : ci;
+            const tenv = mapChainTenv(ci, ownerCi, classTypeEnv(ci, val.ty));
+            const info = ensureMethod(ownerCi, entry.md, tenv);
+            const tramp = this.ifaceTrampJob(ci, lay, ms.key, info);
+            const fv = closureValue(this, tramp, val.reg);
+            this.ins('store ' + val.reg + '+' + ms.abs + ', ' + fv.reg + ' as ptr');
+            this.ins('!' + fv.reg);
+          }
+          const view = this.fresh('r');
+          this.ins(view + ' = ptr_add ' + val.reg + ', ' + viewBase);
+          this.ins('!' + val.reg);
+          return { reg: view, ty: t };
+        }
       }
     }
     const out = this.fresh('r');
@@ -10657,7 +10728,7 @@ export class Ctx {
         const ownerCi = entry.md.owner ? findClass(this.fc, entry.md.owner) || ci : ci;
         const tenv = mapChainTenv(ci, ownerCi, classTypeEnv(ci, val.ty));
         const info = ensureMethod(ownerCi, entry.md, tenv);
-        const tramp = ensureJob({ kind: 'tramp', saName: 'tramp_' + info.saName, fc: this.fc, fnTy: info.fnTy, impl: info.saName });
+        const tramp = this.ifaceTrampJob(ci, lay, key, info);
         const fv = closureValue(this, tramp, val.reg);
         this.ins('store ' + out + '+' + off + ', ' + fv.reg + ' as ptr');
         this.ins('!' + fv.reg);
@@ -20986,14 +21057,33 @@ export function buildFunction(job) {
     const saRet = !retTy || retTy.k === 'void' ? 'void' : (retTy.k === 'opt' ? 'ptr' : saTy(retTy));
     const fn = new Fn(job.saName, saParams, saRet);
     fn.block('L_ENTRY');
-    const callArgs = ['rt', '0', 'env', ...argRegs].join(', ');
+    // (x4-residual) Virtual trampoline: env is the instance; load its
+    // vtable slot closure and call it with self=instance so subclass
+    // overrides dispatch correctly through an interface view.
+    let callTarget = '@' + job.impl, callEnv = '0';
+    if (job.vslot != null) {
+      fn.ins('vtp = load env+0 as ptr');
+      fn.ins('fv = load vtp+' + (job.vslot * 8) + ' as ptr');
+      fn.ins('!vtp');
+      fn.ins('cenv = load fv+0 as ptr');
+      fn.ins('fvt = load fv+8 as ptr');
+      fn.ins('fnp = load fvt+0 as ptr');
+      fn.ins('!fvt');
+      fn.ins('!fv');
+      callTarget = 'fnp'; callEnv = 'cenv';
+    }
+    const callArgs = ['rt', callEnv, 'env', ...argRegs].join(', ');
+    const callOp = job.vslot != null ? 'call_indirect ' : 'call ';
+    const sigSuffix = job.vslot != null ? carriedSig(job.fnTy, retTy) : '';
     if (saRet === 'void') {
-      fn.ins('call @' + job.impl + '(' + callArgs + ')');
+      fn.ins(callOp + callTarget + '(' + callArgs + ')' + sigSuffix);
+      if (job.vslot != null) { fn.ins('!fnp'); fn.ins('!cenv'); }
       fn.ins('!rt'); fn.ins('!env'); fn.ins('!self');
       for (const r of argRegs) fn.ins('!' + r);
       fn.ins('return');
     } else {
-      fn.ins('res = call @' + job.impl + '(' + callArgs + ')');
+      fn.ins('res = ' + callOp + callTarget + '(' + callArgs + ')' + sigSuffix);
+      if (job.vslot != null) { fn.ins('!fnp'); fn.ins('!cenv'); }
       fn.ins('!rt'); fn.ins('!env'); fn.ins('!self');
       for (const r of argRegs) fn.ins('!' + r);
       fn.ins('return res');
