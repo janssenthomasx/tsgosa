@@ -12458,6 +12458,91 @@ export function genBinary(c, e) {
       }
     }
     if (subs.length === 0) subs.push(ci);
+    // (orig) union LHS: the box pointer passed the null check below and
+    // box+0 (the tag word) was read as a vtable -- silent both ways
+    // (null member answered true, cls member false). Dispatch on the
+    // tag instead: cls members load the payload instance and vtable-
+    // compare as usual, every other member answers false. An obj
+    // (interface) member has no readable vtable (the view may be a
+    // rebuilt struct), so a union containing one rejects loudly
+    // rather than answering a silent false for a held instance.
+    const unionTy = l.ty.k === 'union' ? l.ty
+      : (l.ty.k === 'opt' && l.ty.inner.k === 'union' ? l.ty.inner : null);
+    if (unionTy) {
+      if (unionTy.opts.some(o => o.k === 'obj')) {
+        throw unsupported('INSTANCEOF', 'union with interface member');
+      }
+      const resSlotU = c.fresh('s');
+      c.ins(resSlotU + ' = stack_alloc 8');
+      c.ins('store ' + resSlotU + '+0, 0 as i64');
+      const LendU = c.newLabel('IOUE');
+      if (l.ty.k === 'opt' && l.present) {
+        const chkU = c.fresh('r');
+        const LpresU = c.newLabel('IOUP'), LabsU = c.newLabel('IOUA');
+        c.ins(chkU + ' = ne ' + l.present + ', 1'); // absent = present 0 or 2
+        c.ins('!' + l.present);
+        c.fn.br(chkU, LabsU, LpresU);
+        c.fn.block(LabsU);
+        c.ins('!' + l.reg);
+        c.fn.jmp(LendU);
+        c.fn.block(LpresU);
+      }
+      const tagU = c.fresh('r');
+      c.ins(tagU + ' = load ' + l.reg + '+0 as i64');
+      // Mirror the union-remap dispatch: last member is the else-arm,
+      // every case consumes tag + box reg and joins at LendU.
+      unionTy.opts.forEach((o, i) => {
+        const isLast = i === unionTy.opts.length - 1;
+        let Lnext = null;
+        if (!isLast) {
+          const chkT = c.fresh('r');
+          const Lhit = c.newLabel('IOUH'); Lnext = c.newLabel('IOUN');
+          c.ins(chkT + ' = eq ' + tagU + ', ' + i);
+          c.fn.br(chkT, Lhit, Lnext);
+          c.fn.block(Lhit);
+        }
+        if (o.k !== 'cls') {
+          c.ins('!' + tagU); c.ins('!' + l.reg);
+          c.fn.jmp(LendU);
+        } else {
+          const pay = c.fresh('r');
+          c.ins(pay + ' = load ' + l.reg + '+8 as ptr');
+          c.ins('!' + tagU); c.ins('!' + l.reg);
+          const chkP = c.fresh('r');
+          const Lvt = c.newLabel('IOUV'), LnullP = c.newLabel('IOU0');
+          c.ins(chkP + ' = eq ' + pay + ', 0');
+          c.fn.br(chkP, LnullP, Lvt);
+          c.fn.block(LnullP);
+          c.ins('!' + pay);
+          c.fn.jmp(LendU);
+          c.fn.block(Lvt);
+          const vtU = c.fresh('r');
+          c.ins(vtU + ' = load ' + pay + '+0 as ptr');
+          c.ins('!' + pay);
+          let accU = null;
+          for (const sub of subs) {
+            const cvU = c.rtLoad('vt:' + sub.name);
+            const eqU = c.fresh('r');
+            c.ins(eqU + ' = eq ' + vtU + ', ' + cvU);
+            c.ins('!' + cvU);
+            if (!accU) accU = eqU;
+            else { const nU = c.fresh('r'); c.ins(nU + ' = or ' + accU + ', ' + eqU); c.ins('!' + accU); c.ins('!' + eqU); accU = nU; }
+          }
+          c.ins('!' + vtU);
+          const zU = c.fresh('r');
+          c.ins(zU + ' = zext ' + accU + ' as i64');
+          c.ins('!' + accU);
+          c.ins('store ' + resSlotU + '+0, ' + zU + ' as i64');
+          c.ins('!' + zU);
+          c.fn.jmp(LendU);
+        }
+        if (Lnext) c.fn.block(Lnext);
+      });
+      c.fn.block(LendU);
+      const outU = c.fresh('r');
+      c.ins(outU + ' = load ' + resSlotU + '+0 as i64');
+      return { reg: outU, ty: BOOL };
+    }
     const resSlot = c.fresh('s');
     c.ins(resSlot + ' = stack_alloc 8');
     const chk = c.fresh('r');
