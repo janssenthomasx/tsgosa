@@ -1211,8 +1211,17 @@ function registerClass(fc, name, node) {
     for (const p of ci.ctor.node.value.params || []) {
       if (p.type === 'TSParameterProperty') {
         const inner = p.parameter;
+        // (x8) Mirror regular fields: an optional parameter property field
+        // must carry presence (opt flag, 16-byte layout), or the ctor store
+        // drops the param present word and a missing argument reads back
+        // the bare sentinel (NaN / truthy / bad pointer). any/union keep
+        // the bare layout so their loud REJECT boundaries stay identical.
+        let fty = inner.typeAnnotation ? resolveTypeNode(inner.typeAnnotation.typeAnnotation, fc, new Set(ci.typeParams)) : ANY;
+        let fopt = !!inner.optional;
+        if (fty.k === 'opt') { fty = fty.inner; fopt = true; }
+        if (fty.k === 'any' || fty.k === 'union') fopt = false;
         ci.ownFields.push({
-          name: inner.name, ty: inner.typeAnnotation ? resolveTypeNode(inner.typeAnnotation.typeAnnotation, fc, new Set(ci.typeParams)) : ANY,
+          name: inner.name, ty: fty, opt: fopt,
           init: null, paramProp: true, paramName: inner.name,
           ann: inner.typeAnnotation ? inner.typeAnnotation.typeAnnotation : null,
         });
