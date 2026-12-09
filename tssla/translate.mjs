@@ -9969,6 +9969,30 @@ export class Ctx {
     if (val.ty.k === 'set' && t.k !== 'set' && t.k !== 'opt') throw unsupported('SET_COERCE', 'set value into ' + t.k + ' type');
     if (val.ty.k === 'set' && t.k === 'set' && typeKey(val.ty.elem) !== typeKey(t.elem)) throw unsupported('SET_ELEM', 'set element type changes (' + typeKey(val.ty.elem) + ' -> ' + typeKey(t.elem) + ')');
     if (t.k === 'dict' && val.ty.k === 'obj') return this.coerceObjToDict(val, t, opts);
+    if (t.k === 'any' && val.ty.k === 'opt') {
+      // (d28-ternary) boxAny has no opt tag and returned the raw payload
+      // register, losing present (opt -> any TRAP/SILENT). Dispatch on
+      // present: box the inner value, or the undefined tag when absent
+      // (opt absence is undefined-flavoured by mapper design; a
+      // null-origin absence reads undefined here -- registered limit).
+      if (!val.present) return { reg: this.boxAny({ reg: val.reg, ty: val.ty.inner }), ty: ANY };
+      const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+      const has = this.fresh('r'); this.ins(has + ' = ne ' + val.present + ', 0'); this.ins('!' + val.present);
+      const Lt = this.newLabel('OAT'), Lf = this.newLabel('OAF'), Le = this.newLabel('OAE');
+      this.fn.br(has, Lt, Lf);
+      this.fn.block(Lt);
+      const bv = this.boxAny({ reg: val.reg, ty: val.ty.inner });
+      this.ins('store ' + slot + '+0, ' + bv + ' as ptr'); this.ins('!' + bv);
+      this.fn.jmp(Le);
+      this.fn.block(Lf);
+      if (val.reg) this.ins('!' + val.reg);
+      const bu = this.boxAny({ reg: null, ty: UNDEF });
+      this.ins('store ' + slot + '+0, ' + bu + ' as ptr'); this.ins('!' + bu);
+      this.fn.jmp(Le);
+      this.fn.block(Le);
+      const out = this.fresh('r'); this.ins(out + ' = load ' + slot + '+0 as ptr');
+      return { reg: out, ty: ANY };
+    }
     if (t.k === 'any' && val.ty.k !== 'any') return { reg: this.boxAny(val), ty: ANY };
     // (pidx-census) any into a union: if no member is any, the value cannot
     // be placed in the {idx, payload} box without a runtime tag dispatch the
@@ -10040,6 +10064,47 @@ export class Ctx {
       if (val.present) this.ins('!' + val.present);
       const inner = this.coerce(innerVal, t.inner);
       return { reg: inner.reg, ty: t, present: inner.present || this.constI64(1) };
+    }
+    if (val.ty.k === 'opt' && t.k === 'union') {
+      // (d28-ternary) An opt value into a union target must dispatch on
+      // present: present boxes the inner value under its member tag,
+      // absent boxes the null/undef member. The generic opt->non-opt
+      // branch below dropped present and returned the inner type, so the
+      // caller stored the raw payload into the union box-pointer slot
+      // (conditional join c ? null : 5 into number|string|null: illegal
+      // store / silent misread). Absence kind is not recorded in an opt
+      // value, so a union with BOTH null and undefined members cannot be
+      // boxed provably -- reject loudly (JEV reject_loudly). No absent
+      // member: present-assumed, as the scalar branch below.
+      const innerIdx = unionOptIndex(t, val.ty.inner);
+      if (innerIdx < 0) throw unsupported('UNION_COERCE', 'no union opt for ' + val.ty.inner.k);
+      const nullIdx = t.opts.findIndex(o => o.k === 'null');
+      const undefIdx = t.opts.findIndex(o => o.k === 'undef');
+      if (nullIdx >= 0 && undefIdx >= 0) throw unsupported('UNION_COERCE', 'opt value into union with both null and undefined members (absent kind unknowable)');
+      const absentIdx = nullIdx >= 0 ? nullIdx : undefIdx;
+      if (absentIdx < 0 || !val.present) {
+        if (val.present) this.ins('!' + val.present);
+        return this.coerce({ reg: val.reg, ty: val.ty.inner }, t);
+      }
+      const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+      const has = this.fresh('r'); this.ins(has + ' = ne ' + val.present + ', 0'); this.ins('!' + val.present);
+      const Lt = this.newLabel('OUT'), Lf = this.newLabel('OUF'), Le = this.newLabel('OUE');
+      this.fn.br(has, Lt, Lf);
+      this.fn.block(Lt);
+      const bv = this.coerce({ reg: val.reg, ty: val.ty.inner }, t);
+      this.ins('store ' + slot + '+0, ' + bv.reg + ' as ptr'); this.ins('!' + bv.reg);
+      this.fn.jmp(Le);
+      this.fn.block(Lf);
+      if (val.reg) this.ins('!' + val.reg);
+      const b = this.fresh('r');
+      this.ins(b + ' = alloc 16');
+      this.ins('store ' + b + '+0, ' + absentIdx + ' as i64');
+      this.ins('store ' + b + '+8, 0 as i64');
+      this.ins('store ' + slot + '+0, ' + b + ' as ptr'); this.ins('!' + b);
+      this.fn.jmp(Le);
+      this.fn.block(Le);
+      const out = this.fresh('r'); this.ins(out + ' = load ' + slot + '+0 as ptr');
+      return { reg: out, ty: t };
     }
     if (val.ty.k === 'opt' && t.k !== 'opt') {
       // present assumed (narrowed by user logic); drop present flag
@@ -11424,7 +11489,7 @@ export function genExpr(c, e) {
       let v1;
       withNarrowed(c, narrowBindings(c, e.test, true), () => { v1 = genExpr(c, e.consequent); });
       v1 = c.coerce(v1, resTy);
-      c.ins('store ' + slot + '+0, ' + v1.reg + ' as ' + saTy(resTy));
+      c.ins('store ' + slot + '+0, ' + v1.reg + ' as ' + saTyVal(resTy));
       c.ins('!' + v1.reg);
       if (resTy.k === 'opt') { c.ins('store ' + pslot + '+0, ' + (v1.present || '1') + ' as i64'); if (v1.present) c.ins('!' + v1.present); }
       c.fn.jmp(Le);
@@ -11432,13 +11497,13 @@ export function genExpr(c, e) {
       let v2;
       withNarrowed(c, narrowBindings(c, e.test, false), () => { v2 = genExpr(c, e.alternate); });
       v2 = c.coerce(v2, resTy);
-      c.ins('store ' + slot + '+0, ' + v2.reg + ' as ' + saTy(resTy));
+      c.ins('store ' + slot + '+0, ' + v2.reg + ' as ' + saTyVal(resTy));
       c.ins('!' + v2.reg);
       if (resTy.k === 'opt') { c.ins('store ' + pslot + '+0, ' + (v2.present || '1') + ' as i64'); if (v2.present) c.ins('!' + v2.present); }
       c.fn.jmp(Le);
       c.fn.block(Le);
       const out = { reg: c.fresh('r'), ty: resTy };
-      c.ins(out.reg + ' = load ' + slot + '+0 as ' + saTy(resTy));
+      c.ins(out.reg + ' = load ' + slot + '+0 as ' + saTyVal(resTy));
       if (resTy.k === 'opt') { out.present = c.fresh('r'); c.ins(out.present + ' = load ' + pslot + '+0 as i64'); }
       return out;
     }
@@ -12228,7 +12293,7 @@ export function genLogical(c, e) {
     c.fn.br(has, Lt, Lf);
     c.fn.block(Lt);
     let v1 = c.coerce({ reg: l.reg, ty: l.ty.inner }, resTy);
-    c.ins('store ' + slot + '+0, ' + v1.reg + ' as ' + saTy(resTy));
+    c.ins('store ' + slot + '+0, ' + v1.reg + ' as ' + saTyVal(resTy));
     c.ins('!' + v1.reg);
     if (resTy.k === 'opt') { c.ins('store ' + pslot + '+0, ' + (v1.present || '1') + ' as i64'); if (v1.present) c.ins('!' + v1.present); }
     c.fn.jmp(Le);
@@ -12236,13 +12301,13 @@ export function genLogical(c, e) {
     if (l.reg) c.ins('!' + l.reg);
     let v2 = genExpr(c, e.right);
     v2 = c.coerce(v2, resTy);
-    c.ins('store ' + slot + '+0, ' + v2.reg + ' as ' + saTy(resTy));
+    c.ins('store ' + slot + '+0, ' + v2.reg + ' as ' + saTyVal(resTy));
     c.ins('!' + v2.reg);
     if (resTy.k === 'opt') { c.ins('store ' + pslot + '+0, ' + (v2.present || '1') + ' as i64'); if (v2.present) c.ins('!' + v2.present); }
     c.fn.jmp(Le);
     c.fn.block(Le);
     const out = { reg: c.fresh('r'), ty: resTy };
-    c.ins(out.reg + ' = load ' + slot + '+0 as ' + saTy(resTy));
+    c.ins(out.reg + ' = load ' + slot + '+0 as ' + saTyVal(resTy));
     if (resTy.k === 'opt') { out.present = c.fresh('r'); c.ins(out.present + ' = load ' + pslot + '+0 as i64'); }
     return out;
   }
@@ -12274,11 +12339,11 @@ export function genLogical(c, e) {
   let pslot = null;
   if (resTy.k === 'opt') { pslot = c.fresh('s'); c.ins(pslot + ' = stack_alloc 8'); }
   const lv = c.coerce(l, resTy);
-  c.ins('store ' + slot + '+0, ' + lv.reg + ' as ' + saTy(resTy));
+  c.ins('store ' + slot + '+0, ' + lv.reg + ' as ' + saTyVal(resTy));
   c.ins('!' + lv.reg);
   if (resTy.k === 'opt') { c.ins('store ' + pslot + '+0, ' + (lv.present || '1') + ' as i64'); if (lv.present) c.ins('!' + lv.present); }
   const probe = { reg: c.fresh('r'), ty: resTy };
-  c.ins(probe.reg + ' = load ' + slot + '+0 as ' + saTy(resTy));
+  c.ins(probe.reg + ' = load ' + slot + '+0 as ' + saTyVal(resTy));
   if (resTy.k === 'opt') { probe.present = c.fresh('r'); c.ins(probe.present + ' = load ' + pslot + '+0 as i64'); }
   const cond = resTy.k === 'union' ? truthyTagged(c, probe) : c.truthy(probe);
   const Lr = c.newLabel('LR'), Le = c.newLabel('LE'), LeT = c.newLabel('LET');
@@ -12286,7 +12351,7 @@ export function genLogical(c, e) {
   c.fn.block(Lr);
   let rv = genExpr(c, e.right);
   rv = c.coerce(rv, resTy);
-  c.ins('store ' + slot + '+0, ' + rv.reg + ' as ' + saTy(resTy));
+  c.ins('store ' + slot + '+0, ' + rv.reg + ' as ' + saTyVal(resTy));
   c.ins('!' + rv.reg);
   if (resTy.k === 'opt') { c.ins('store ' + pslot + '+0, ' + (rv.present || '1') + ' as i64'); if (rv.present) c.ins('!' + rv.present); }
   c.fn.jmp(Le);
@@ -12294,7 +12359,7 @@ export function genLogical(c, e) {
   c.fn.jmp(Le);
   c.fn.block(Le);
   const out = { reg: c.fresh('r'), ty: resTy };
-  c.ins(out.reg + ' = load ' + slot + '+0 as ' + saTy(resTy));
+  c.ins(out.reg + ' = load ' + slot + '+0 as ' + saTyVal(resTy));
   if (resTy.k === 'opt') { out.present = c.fresh('r'); c.ins(out.present + ' = load ' + pslot + '+0 as i64'); }
   return out;
 }
