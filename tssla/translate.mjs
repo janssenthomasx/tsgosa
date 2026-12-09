@@ -1177,6 +1177,7 @@ function registerClass(fc, name, node) {
     superName: node.superClass && node.superClass.type === 'Identifier' ? node.superClass.name : null,
     typeParams: ((node.typeParameters && node.typeParameters.params) || []).map(p => p.name.name || p.name),
     ownFields: [], methods: new Map(), statics: { fields: [], methods: new Map() },
+    implements: (node.implements || []).map(i => i.expression && i.expression.name).filter(Boolean),
     ctor: null, abstract: !!node.abstract,
   };
   for (const m of node.body.body) {
@@ -1333,6 +1334,30 @@ export function classLayout(ci) {
   }
   ci._layout = { chain, fields, vt, vtIndex };
   return ci._layout;
+}
+// (x4-iface-write) Extra instance allocation beyond the class field area so
+// an embedded interface view (coerceClsToObj) can hold method trampoline
+// slots past the data fields: interface I { v; inc() } viewed on class
+// C { v } needs a 16-byte view over an 8-byte field area. Sized from the
+// implements clause (chain-wide); interfaces without data fields keep the
+// copy adapter and need no pad. Unresolvable interface names pad 0, which
+// only makes the view ineligible (copy fallback), never unsound.
+export function classViewPad(ci) {
+  if (ci._viewPad != null) return ci._viewPad;
+  const lay = classLayout(ci);
+  const base = Math.max(8, fieldsSize(lay.fields));
+  let pad = 0;
+  for (const c of lay.chain) {
+    for (const nm of c.implements || []) {
+      const d = c.fc.ifaces && c.fc.ifaces.get(nm);
+      const rt = d && d.resolved;
+      if (!rt || rt.k !== 'obj') continue;
+      if (!rt.fields.some(f => f.ty.k !== 'fn')) continue;
+      pad = Math.max(pad, fieldsSize(rt.fields) - base);
+    }
+  }
+  ci._viewPad = Math.max(0, pad);
+  return ci._viewPad;
 }
 
 // ---------------- SA emitter ----------------
@@ -10367,15 +10392,82 @@ export class Ctx {
   // vtable array as a closure value -- env=vtable[0], vt=vtable[1] (out of
   // bounds for a one-method class) -- and segfault on any interface method
   // call, optional-parameter or not. Rebuild an adapter in the target layout
-  // (the obj->obj precedent): data fields copy from their class offsets,
+  // (obj->obj precedent): data fields copy from their class offsets,
   // method fields get a trampoline closure whose env is the instance and
   // which calls the impl with self=instance, so `this` and mutation through
-  // methods stay correct. Known deviation: a direct field write through the
-  // interface view updates the adapter copy, not the instance (registered).
+  // methods stay correct.
+  // (x4-iface-write) The copy broke aliasing: a direct field write through
+  // the interface view updated the adapter copy, not the instance (and reads
+  // went stale after instance writes). When every interface data field maps
+  // to a class storage field at the identical offset with identical opt/type,
+  // method view slots overlap no class storage, and the view fits the
+  // instance allocation (classViewPad), return an embedded view pointer
+  // (instance+8) instead: data slots ARE the class field slots, so reads and
+  // writes alias truly even after escape (param/return/array). Method slots
+  // are (re)filled with trampolines at coerce time. Ineligible shapes
+  // (reordered/subset data fields, accessor-backed fields, view overflow)
+  // keep the copy adapter as a registered residual.
   coerceClsToObj(val, t) {
     const ci = findClass(this.fc, val.ty.name);
     if (!ci) return { reg: val.reg, ty: t };
     const lay = classLayout(ci);
+    if (t.fields.some(f => f.ty.k !== 'fn')) {
+      const viewSize = fieldsSize(t.fields);
+      const allocFields = Math.max(8, fieldsSize(lay.fields)) + classViewPad(ci);
+      let eligible = viewSize <= allocFields;
+      const methodSlots = [];
+      if (eligible) {
+        for (let ti = 0; ti < t.fields.length && eligible; ti++) {
+          const tf = t.fields[ti];
+          const off = fieldOffset(t.fields, ti);
+          const key = tf.name != null ? tf.name + ':method' : null;
+          if (tf.ty.k === 'fn' && key && lay.vtIndex.has(key)) {
+            // (x4-iface-write) Two interface views of one instance share the
+            // view region: I1 { v; inc() } and I2 { v; dec() } both place
+            // their method slot at +8, so the second coerce would overwrite
+            // the first view's trampoline and c1.inc() would call dec.
+            // First (class, offset) claim wins at translate time; a
+            // conflicting coerce falls back to the copy adapter.
+            if (!G.viewMethodSlots) G.viewMethodSlots = new Map();
+            const claim = G.viewMethodSlots.get(ci.name + ':' + off);
+            if (claim && claim !== key) { eligible = false; break; }
+            for (let i = 0; i < lay.fields.length; i++) {
+              const soff = fieldOffset(lay.fields, i);
+              const ssize = fieldIsOpt(lay.fields[i]) ? 16 : 8;
+              if (off < soff + ssize && soff < off + 8) { eligible = false; break; }
+            }
+            if (eligible) methodSlots.push({ tf, off, key });
+            continue;
+          }
+          if (tf.symId != null || tf.kind === 'get' || tf.kind === 'set') { eligible = false; break; }
+          const si = lay.fields.findIndex(f => f.name === tf.name);
+          if (si < 0) { eligible = false; break; }
+          const sf = lay.fields[si];
+          if (fieldOffset(lay.fields, si) !== off) { eligible = false; break; }
+          if (fieldIsOpt(sf) !== fieldIsOpt(tf)) { eligible = false; break; }
+          let sty = substFieldTy(this, ci, val.ty, sf);
+          if (sty.k === 'opt') sty = sty.inner;
+          if (typeKey(sty) !== typeKey(fieldInner(tf))) { eligible = false; break; }
+        }
+      }
+      if (eligible) {
+        for (const ms of methodSlots) G.viewMethodSlots.set(ci.name + ':' + ms.off, ms.key);
+        for (const ms of methodSlots) {
+          const entry = lay.vt[lay.vtIndex.get(ms.key)];
+          const ownerCi = entry.md.owner ? findClass(this.fc, entry.md.owner) || ci : ci;
+          const tenv = mapChainTenv(ci, ownerCi, classTypeEnv(ci, val.ty));
+          const info = ensureMethod(ownerCi, entry.md, tenv);
+          const tramp = ensureJob({ kind: 'tramp', saName: 'tramp_' + info.saName, fc: this.fc, fnTy: info.fnTy, impl: info.saName });
+          const fv = closureValue(this, tramp, val.reg);
+          this.ins('store ' + val.reg + '+' + (8 + ms.off) + ', ' + fv.reg + ' as ptr');
+          this.ins('!' + fv.reg);
+        }
+        const view = this.fresh('r');
+        this.ins(view + ' = ptr_add ' + val.reg + ', 8');
+        this.ins('!' + val.reg);
+        return { reg: view, ty: t };
+      }
+    }
     const out = this.fresh('r');
     this.ins(out + ' = alloc ' + Math.max(8, fieldsSize(t.fields)));
     t.fields.forEach((tf, ti) => {
@@ -18276,7 +18368,7 @@ export function genNew(c, e) {
       if (!G.classInsts.has(instKey)) { G.classInsts.set(instKey, { ci, tenv }); rtSlot('vt:' + instKey, 'class vtable'); }
       const lay = classLayout(ci);
       const inst = c.fresh('r');
-      c.ins(inst + ' = alloc ' + (8 + Math.max(8, fieldsSize(lay.fields))));
+      c.ins(inst + ' = alloc ' + (8 + Math.max(8, fieldsSize(lay.fields)) + classViewPad(ci))); // (x4-iface-write) view pad
       const vtp = c.rtLoad('vt:' + instKey);
       c.ins('store ' + inst + '+0, ' + vtp + ' as ptr');
       c.ins('!' + vtp);
