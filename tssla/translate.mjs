@@ -13435,7 +13435,7 @@ export function evalArgsSpread(c, fnTy, argNodes) {
     : { spread: false, node: a });
   let qi = 0;
   let lastSpread = null;
-  const pull = () => {
+  const pull = (wantTy) => {
     while (qi < queue.length) {
       const q = queue[qi];
       if (!q.spread) { qi++; return { node: q.node }; }
@@ -13451,7 +13451,13 @@ export function evalArgsSpread(c, fnTy, argNodes) {
       if (q.ty.k === 'tup' && q.idx >= q.ty.elems.length) { qi++; continue; }
       if (q.idx === Number.MAX_SAFE_INTEGER) { qi++; continue; }
       const srcReg = c.fresh('r'); c.ins(srcReg + ' = load ' + q.slot + '+0 as ptr');
-      const elem = extractElem(c, { reg: srcReg, ty: q.ty }, q.idx, elemTyOf(q.ty, q.idx));
+      // (x10) Spread shortage into an optional parameter: extract the
+      // element as optT(elemTy) when it matches the parameter's inner
+      // type, so extractElem's runtime bounds check carries present
+      // (0 past the spread end) into coerceArg instead of present=1.
+      const et0 = elemTyOf(q.ty, q.idx);
+      const et = (wantTy && wantTy.k === 'opt' && et0.k !== 'opt' && typeKey(et0) === typeKey(wantTy.inner)) ? optT(et0) : et0;
+      const elem = extractElem(c, { reg: srcReg, ty: q.ty }, q.idx, et);
       c.ins('!' + srcReg);
       q.idx++;
       lastSpread = q;
@@ -13475,6 +13481,17 @@ export function evalArgsSpread(c, fnTy, argNodes) {
           // pull() consumed exactly one element of lastSpread; drain the
           // remainder of that same spread, then continue with the queue
           const q = lastSpread;
+          if (q && q.slot && q.ty.k !== 'tup') {
+            // (x10) Drain from the pulled element's own index through the
+            // runtime-length loop: pushing the pulled element directly
+            // pushed an out-of-bounds sentinel into rest on shortage.
+            if (r.value.present) c.ins('!' + r.value.present);
+            c.ins('!' + r.value.reg);
+            const srcReg = c.fresh('r'); c.ins(srcReg + ' = load ' + q.slot + '+0 as ptr');
+            spreadIntoFrom(c, arrSlot, { reg: srcReg, ty: q.ty }, elemTy, q.idx - 1);
+            c.ins('!' + srcReg);
+            q.idx = Number.MAX_SAFE_INTEGER;
+          } else {
           arrPushVal(c, arrSlot, r.value, p.ty);
           if (q && q.slot) {
             if (q.ty.k === 'tup') {
@@ -13492,13 +13509,14 @@ export function evalArgsSpread(c, fnTy, argNodes) {
               q.idx = Number.MAX_SAFE_INTEGER;
             }
           }
+          }
         }
       }
       const arrOut = c.fresh('r'); c.ins(arrOut + ' = load ' + arrSlot + '+0 as ptr');
       out.push([arrOut]);
       break;
     }
-    const r = pull();
+    const r = pull(p.ty);
     if (r === null) { out.push(sentinelArg(c, p)); continue; }
     if (r.node) {
       if ((r.node.type === 'ArrowFunctionExpression' || r.node.type === 'FunctionExpression') && p.ty.k === 'fn') {
