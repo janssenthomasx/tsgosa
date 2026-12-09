@@ -9972,20 +9972,28 @@ export class Ctx {
     if (t.k === 'any' && val.ty.k === 'opt') {
       // (d28-ternary) boxAny has no opt tag and returned the raw payload
       // register, losing present (opt -> any TRAP/SILENT). Dispatch on
-      // present: box the inner value, or the undefined tag when absent
-      // (opt absence is undefined-flavoured by mapper design; a
-      // null-origin absence reads undefined here -- registered limit).
+      // present. (opt-null-flavor) present is tristate, so the absent
+      // branch boxes the null tag for present=2, undefined for 0.
       if (!val.present) return { reg: this.boxAny({ reg: val.reg, ty: val.ty.inner }), ty: ANY };
       const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
-      const has = this.fresh('r'); this.ins(has + ' = ne ' + val.present + ', 0'); this.ins('!' + val.present);
+      const has = this.fresh('r'); this.ins(has + ' = eq ' + val.present + ', 1');
       const Lt = this.newLabel('OAT'), Lf = this.newLabel('OAF'), Le = this.newLabel('OAE');
       this.fn.br(has, Lt, Lf);
       this.fn.block(Lt);
+      this.ins('!' + val.present);
       const bv = this.boxAny({ reg: val.reg, ty: val.ty.inner });
       this.ins('store ' + slot + '+0, ' + bv + ' as ptr'); this.ins('!' + bv);
       this.fn.jmp(Le);
       this.fn.block(Lf);
       if (val.reg) this.ins('!' + val.reg);
+      const isNull = this.fresh('r'); this.ins(isNull + ' = eq ' + val.present + ', 2'); this.ins('!' + val.present);
+      const Ln = this.newLabel('OAN'), Lu = this.newLabel('OAU');
+      this.fn.br(isNull, Ln, Lu);
+      this.fn.block(Ln);
+      const bn = this.boxAny({ reg: null, ty: NULLT });
+      this.ins('store ' + slot + '+0, ' + bn + ' as ptr'); this.ins('!' + bn);
+      this.fn.jmp(Le);
+      this.fn.block(Lu);
       const bu = this.boxAny({ reg: null, ty: UNDEF });
       this.ins('store ' + slot + '+0, ' + bu + ' as ptr'); this.ins('!' + bu);
       this.fn.jmp(Le);
@@ -10050,8 +10058,13 @@ export class Ctx {
     }
     if (t.k === 'opt') {
       if (val.ty.k === 'null' || val.ty.k === 'undef') {
+        // (opt-null-flavor) present is tristate: 1 present, 0 undefined-
+        // absent, 2 null-absent. The mapper folds number|null and
+        // number|undefined both to opt(number); the absent kind lives in
+        // the present register so ===null/===undefined, printing, typeof
+        // and opt->any/union dispatch can tell them apart.
         const z = this.fresh('r'); this.ins(z + ' = 0');
-        return { reg: z, ty: t, present: this.constI64(0) };
+        return { reg: z, ty: t, present: this.constI64(val.ty.k === 'null' ? 2 : 0) };
       }
       // (hashmap E12) Coerce the INNER value, not the opt value: passing
       // the opt value to coerce(val, t.inner) strips the opt and returns
@@ -10061,8 +10074,15 @@ export class Ctx {
       // drop the present flag, as the opt->non-opt branch does -- present
       // stays assumed), then coerce the inner value to the target inner.
       const innerVal = val.ty.k === 'opt' ? { reg: val.reg, ty: val.ty.inner } : val;
-      if (val.present) this.ins('!' + val.present);
       const inner = this.coerce(innerVal, t.inner);
+      if (val.ty.k === 'opt' && val.present) {
+        // (opt-null-flavor) opt->opt keeps the source present word
+        // (tristate absent kind included); the old code dropped it and
+        // fabricated present=1, resurrecting absent values as present.
+        if (inner.present) this.ins('!' + inner.present);
+        return { reg: inner.reg, ty: t, present: val.present };
+      }
+      if (val.present) this.ins('!' + val.present);
       return { reg: inner.reg, ty: t, present: inner.present || this.constI64(1) };
     }
     if (val.ty.k === 'opt' && t.k === 'union') {
@@ -10076,32 +10096,48 @@ export class Ctx {
       // value, so a union with BOTH null and undefined members cannot be
       // boxed provably -- reject loudly (JEV reject_loudly). No absent
       // member: present-assumed, as the scalar branch below.
+      // (opt-null-flavor) present is tristate (1/0/2 = present/undefined/
+      // null), so a union with BOTH null and undefined members boxes the
+      // absent kind the value actually carries; the previous loud reject
+      // for that shape is lifted.
       const innerIdx = unionOptIndex(t, val.ty.inner);
       if (innerIdx < 0) throw unsupported('UNION_COERCE', 'no union opt for ' + val.ty.inner.k);
       const nullIdx = t.opts.findIndex(o => o.k === 'null');
       const undefIdx = t.opts.findIndex(o => o.k === 'undef');
-      if (nullIdx >= 0 && undefIdx >= 0) throw unsupported('UNION_COERCE', 'opt value into union with both null and undefined members (absent kind unknowable)');
       const absentIdx = nullIdx >= 0 ? nullIdx : undefIdx;
       if (absentIdx < 0 || !val.present) {
         if (val.present) this.ins('!' + val.present);
         return this.coerce({ reg: val.reg, ty: val.ty.inner }, t);
       }
       const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
-      const has = this.fresh('r'); this.ins(has + ' = ne ' + val.present + ', 0'); this.ins('!' + val.present);
+      const has = this.fresh('r'); this.ins(has + ' = eq ' + val.present + ', 1');
       const Lt = this.newLabel('OUT'), Lf = this.newLabel('OUF'), Le = this.newLabel('OUE');
       this.fn.br(has, Lt, Lf);
       this.fn.block(Lt);
+      this.ins('!' + val.present);
       const bv = this.coerce({ reg: val.reg, ty: val.ty.inner }, t);
       this.ins('store ' + slot + '+0, ' + bv.reg + ' as ptr'); this.ins('!' + bv.reg);
       this.fn.jmp(Le);
       this.fn.block(Lf);
       if (val.reg) this.ins('!' + val.reg);
-      const b = this.fresh('r');
-      this.ins(b + ' = alloc 16');
-      this.ins('store ' + b + '+0, ' + absentIdx + ' as i64');
-      this.ins('store ' + b + '+8, 0 as i64');
-      this.ins('store ' + slot + '+0, ' + b + ' as ptr'); this.ins('!' + b);
-      this.fn.jmp(Le);
+      const boxAbsent = (idx) => {
+        const b = this.fresh('r');
+        this.ins(b + ' = alloc 16');
+        this.ins('store ' + b + '+0, ' + idx + ' as i64');
+        this.ins('store ' + b + '+8, 0 as i64');
+        this.ins('store ' + slot + '+0, ' + b + ' as ptr'); this.ins('!' + b);
+        this.fn.jmp(Le);
+      };
+      if (nullIdx >= 0 && undefIdx >= 0) {
+        const isNull = this.fresh('r'); this.ins(isNull + ' = eq ' + val.present + ', 2'); this.ins('!' + val.present);
+        const Ln = this.newLabel('OUN'), Lu = this.newLabel('OUU');
+        this.fn.br(isNull, Ln, Lu);
+        this.fn.block(Ln); boxAbsent(nullIdx);
+        this.fn.block(Lu); boxAbsent(undefIdx);
+      } else {
+        this.ins('!' + val.present);
+        boxAbsent(absentIdx);
+      }
       this.fn.block(Le);
       const out = this.fresh('r'); this.ins(out + ' = load ' + slot + '+0 as ptr');
       return { reg: out, ty: t };
@@ -10784,9 +10820,27 @@ export class Ctx {
       }
       case 'null': case 'undef': this.ins(c + ' = 0'); if (val.reg) this.ins('!' + val.reg); return c;
       case 'opt': {
-        this.ins(c + ' = ne ' + val.present + ', 0');
+        // (opt-null-flavor) absent (present 0 undefined / 2 null) is
+        // falsy; a present value judges by its inner truthiness (0, false
+        // and "" are falsy too -- the old present-only test read them
+        // truthy). Branch so an absent payload pointer is never read.
+        const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+        const has = this.fresh('r'); this.ins(has + ' = eq ' + val.present + ', 1');
         this.ins('!' + val.present);
+        const Lt = this.newLabel('TOT'), Lf = this.newLabel('TOF'), Le = this.newLabel('TOE');
+        this.fn.br(has, Lt, Lf);
+        this.fn.block(Lt);
+        const it = this.truthy({ reg: val.reg, ty: val.ty.inner });
+        const iz = this.fresh('r'); this.ins(iz + ' = zext ' + it + ' as i64'); this.ins('!' + it);
+        this.ins('store ' + slot + '+0, ' + iz + ' as i64'); this.ins('!' + iz);
+        this.fn.jmp(Le);
+        this.fn.block(Lf);
         if (val.reg) this.ins('!' + val.reg);
+        this.ins('store ' + slot + '+0, 0 as i64');
+        this.fn.jmp(Le);
+        this.fn.block(Le);
+        const out = this.fresh('r'); this.ins(out + ' = load ' + slot + '+0 as i64');
+        this.ins(c + ' = ne ' + out + ', 0'); this.ins('!' + out);
         return c;
       }
       case 'any':
@@ -10870,9 +10924,35 @@ export class Ctx {
       case 'union': return unionToStr(this, val);
       case 'lit': return this.toStr({ reg: val.reg, ty: val.ty.base, present: val.present });
       case 'opt': {
+        // (opt-null-flavor) absent opt stringifies by kind: null ->
+        // "null", undefined -> "undefined" (the old code stringified the
+        // sentinel payload). No present register: present-assumed.
+        if (!val.present) return this.toStr({ reg: val.reg, ty: val.ty.inner });
+        const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+        const has = this.fresh('r'); this.ins(has + ' = eq ' + val.present + ', 1');
+        const Lt = this.newLabel('TST'), Lf = this.newLabel('TSF'), Le = this.newLabel('TSE');
+        this.fn.br(has, Lt, Lf);
+        this.fn.block(Lt);
+        this.ins('!' + val.present);
         const inner = this.toStr({ reg: val.reg, ty: val.ty.inner });
-        if (val.present) this.ins('!' + val.present);
-        return inner;
+        this.ins('store ' + slot + '+0, ' + inner.reg + ' as ptr'); this.ins('!' + inner.reg);
+        this.fn.jmp(Le);
+        this.fn.block(Lf);
+        if (val.reg) this.ins('!' + val.reg);
+        const isNull = this.fresh('r'); this.ins(isNull + ' = eq ' + val.present + ', 2'); this.ins('!' + val.present);
+        const Ln = this.newLabel('TSN'), Lu = this.newLabel('TSU');
+        this.fn.br(isNull, Ln, Lu);
+        this.fn.block(Ln);
+        const sn = this.litStr('null');
+        this.ins('store ' + slot + '+0, ' + sn.reg + ' as ptr'); this.ins('!' + sn.reg);
+        this.fn.jmp(Le);
+        this.fn.block(Lu);
+        const su = this.litStr('undefined');
+        this.ins('store ' + slot + '+0, ' + su.reg + ' as ptr'); this.ins('!' + su.reg);
+        this.fn.jmp(Le);
+        this.fn.block(Le);
+        const out = this.fresh('r'); this.ins(out + ' = load ' + slot + '+0 as ptr');
+        return { reg: out, ty: STR };
       }
       default:
         throw unsupported('TOSTRING', 'String() of ' + val.ty.k);
@@ -12068,7 +12148,7 @@ export function genBinary(c, e) {
     const Lnull = c.newLabel('ION'), Lchk = c.newLabel('IOC'), Lend = c.newLabel('IOE');
     if (l.ty.k === 'opt' && l.present) {
       // opt value: (payload, present); absent means present == 0.
-      c.ins(chk + ' = eq ' + l.present + ', 0');
+      c.ins(chk + ' = ne ' + l.present + ', 1'); // (opt-null-flavor) absent = present 0 or 2
       c.ins('!' + l.present);
     } else {
       // class object or union box: a null pointer is the null member.
@@ -12145,7 +12225,8 @@ export function genBinary(c, e) {
 function isNullishVal(c, v) {
   const out = c.fresh('r');
   if (v.ty.k === 'null' || v.ty.k === 'undef') { if (v.reg) c.ins('!' + v.reg); c.ins(out + ' = 1'); return out; }
-  if (v.ty.k === 'opt') { c.ins(out + ' = eq ' + v.present + ', 0'); c.ins('!' + v.present); if (v.reg) c.ins('!' + v.reg); return out; }
+  // (opt-null-flavor) both absent kinds are nullish
+  if (v.ty.k === 'opt') { c.ins(out + ' = ne ' + v.present + ', 1'); c.ins('!' + v.present); if (v.reg) c.ins('!' + v.reg); return out; }
   if (v.reg) c.ins('!' + v.reg);
   c.ins(out + ' = 0');
   return out;
@@ -12159,8 +12240,10 @@ export function optEq(c, l, r, negate) {
       return out;
     }
     if (x.ty.k === 'null') {
-      if (o.present) c.ins('!' + o.present); if (o.reg) c.ins('!' + o.reg); if (x.reg) c.ins('!' + x.reg);
-      return c.constI64(0);
+      // (opt-null-flavor) ===null is present==2 (was constant false)
+      const out = c.fresh('r'); c.ins(out + ' = eq ' + o.present + ', 2');
+      c.ins('!' + o.present); if (o.reg) c.ins('!' + o.reg); if (x.reg) c.ins('!' + x.reg);
+      return out;
     }
     const resSlot = c.fresh('s'); c.ins(resSlot + ' = stack_alloc 8');
     const chk = c.fresh('r'); c.ins(chk + ' = eq ' + o.present + ', 1'); c.ins('!' + o.present);
@@ -12287,7 +12370,7 @@ export function genLogical(c, e) {
     const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
     let pslot = null;
     if (resTy.k === 'opt') { pslot = c.fresh('s'); c.ins(pslot + ' = stack_alloc 8'); }
-    const has = c.fresh('r'); c.ins(has + ' = ne ' + l.present + ', 0');
+    const has = c.fresh('r'); c.ins(has + ' = eq ' + l.present + ', 1'); // (opt-null-flavor) ?? falls through on both absent kinds
     c.ins('!' + l.present);
     const Lt = c.newLabel('NL'), Lf = c.newLabel('NR'), Le = c.newLabel('NE');
     c.fn.br(has, Lt, Lf);
@@ -12467,18 +12550,27 @@ export function typeofValue(c, v) {
     case 'fn': if (v.reg) c.ins('!' + v.reg); return c.litStr('function');
     case 'sym': if (v.reg) c.ins('!' + v.reg); return c.litStr('symbol');
     case 'opt': {
-      // present ? typeof inner : 'undefined'
+      // present ? typeof inner : absent kind (null -> 'object',
+      // undefined -> 'undefined') (opt-null-flavor tristate)
       const resSlot = c.fresh('s'); c.ins(resSlot + ' = stack_alloc 8');
-      const has = c.fresh('r'); c.ins(has + ' = ne ' + v.present + ', 0');
-      c.ins('!' + v.present);
+      const has = c.fresh('r'); c.ins(has + ' = eq ' + v.present + ', 1');
       const Lt = c.newLabel('TOT'), Lf = c.newLabel('TOF'), Le = c.newLabel('TOE');
       c.fn.br(has, Lt, Lf);
       c.fn.block(Lt);
+      c.ins('!' + v.present);
       const s1 = typeofValue(c, { reg: v.reg, ty: v.ty.inner });
       c.ins('store ' + resSlot + '+0, ' + s1.reg + ' as ptr'); c.ins('!' + s1.reg);
       c.fn.jmp(Le);
       c.fn.block(Lf);
       if (v.reg) c.ins('!' + v.reg);
+      const isNull = c.fresh('r'); c.ins(isNull + ' = eq ' + v.present + ', 2'); c.ins('!' + v.present);
+      const Ln = c.newLabel('TON'), Lu = c.newLabel('TOU');
+      c.fn.br(isNull, Ln, Lu);
+      c.fn.block(Ln);
+      const s3 = c.litStr('object');
+      c.ins('store ' + resSlot + '+0, ' + s3.reg + ' as ptr'); c.ins('!' + s3.reg);
+      c.fn.jmp(Le);
+      c.fn.block(Lu);
       const s2 = c.litStr('undefined');
       c.ins('store ' + resSlot + '+0, ' + s2.reg + ' as ptr'); c.ins('!' + s2.reg);
       c.fn.jmp(Le);
@@ -13457,7 +13549,7 @@ export function optChainRead(c, e, base) {
   const outTy = mt.k === 'opt' ? mt : optT(mt);
   const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
   const pslot = c.fresh('s'); c.ins(pslot + ' = stack_alloc 8');
-  const has = c.fresh('r'); c.ins(has + ' = ne ' + base.present + ', 0');
+  const has = c.fresh('r'); c.ins(has + ' = eq ' + base.present + ', 1'); // (opt-null-flavor) ?. short-circuits on both absent kinds
   c.ins('!' + base.present);
   const Lt = c.newLabel('OCT'), Lf = c.newLabel('OCF'), Le = c.newLabel('OCE');
   c.fn.br(has, Lt, Lf);
@@ -13909,15 +14001,23 @@ export function printValue(c, v, err) {
       return;
     }
     case 'opt': {
-      const has = c.fresh('r'); c.ins(has + ' = ne ' + v.present + ', 0');
-      c.ins('!' + v.present);
+      // (opt-null-flavor) absent prints by kind: null / undefined
+      const has = c.fresh('r'); c.ins(has + ' = eq ' + v.present + ', 1');
       const Lt = c.newLabel('PVT'), Lf = c.newLabel('PVF'), Le = c.newLabel('PVE');
       c.fn.br(has, Lt, Lf);
       c.fn.block(Lt);
+      c.ins('!' + v.present);
       printValue(c, { reg: v.reg, ty: v.ty.inner }, err);
       c.fn.jmp(Le);
       c.fn.block(Lf);
       if (v.reg) c.ins('!' + v.reg);
+      const isNull = c.fresh('r'); c.ins(isNull + ' = eq ' + v.present + ', 2'); c.ins('!' + v.present);
+      const Ln = c.newLabel('PVN'), Lu = c.newLabel('PVU');
+      c.fn.br(isNull, Ln, Lu);
+      c.fn.block(Ln);
+      c.ins('call ' + P + 'const(&TSC_NULL_S, 4)');
+      c.fn.jmp(Le);
+      c.fn.block(Lu);
       c.ins('call ' + P + 'const(&TSC_UNDEF_S, 9)');
       c.fn.jmp(Le);
       c.fn.block(Le);
@@ -14513,7 +14613,7 @@ export function arrayStaticCall(c, mn, e) {
         c.ins('!' + p); c.dropV(a);
         throw unsupported('ARRAY_STATIC', 'Array.isArray of opt<' + inner.k + '>');
       }
-      const pr = c.fresh('r'); c.ins(pr + ' = ne ' + p + ', 0');
+      const pr = c.fresh('r'); c.ins(pr + ' = eq ' + p + ', 1'); // (opt-null-flavor) absent either kind is not an array
       const r = c.fresh('r'); c.ins(r + ' = and ' + pr + ', ' + innerRes);
       c.ins('!' + p); c.ins('!' + pr); c.ins('!' + innerRes); c.ins('!' + a.reg);
       return { reg: r, ty: BOOL };
@@ -14888,18 +14988,27 @@ export function globalIsNaNFinite(c, wantNaN, node) {
     }
     case 'opt': {
       const resSlot = c.fresh('s'); c.ins(resSlot + ' = stack_alloc 8');
-      const has = c.fresh('r'); c.ins(has + ' = ne ' + v.present + ', 0');
-      c.ins('!' + v.present);
+      const has = c.fresh('r'); c.ins(has + ' = eq ' + v.present + ', 1');
       const Lt = c.newLabel('GNT'), Lf = c.newLabel('GNF'), Le = c.newLabel('GNE');
       c.fn.br(has, Lt, Lf);
       c.fn.block(Lt);
+      c.ins('!' + v.present);
       const inner = globalIsNaNFiniteVal(c, wantNaN, { reg: v.reg, ty: v.ty.inner });
       c.ins('store ' + resSlot + '+0, ' + inner.reg + ' as i64');
       c.ins('!' + inner.reg);
       c.fn.jmp(Le);
       c.fn.block(Lf);
       if (v.reg) c.ins('!' + v.reg);
-      c.ins('store ' + resSlot + '+0, ' + (wantNaN ? '1' : '0') + ' as i64');
+      // (opt-null-flavor) Number(null)=0 (not NaN), Number(undefined)=NaN
+      const isNull = c.fresh('r'); c.ins(isNull + ' = eq ' + v.present + ', 2'); c.ins('!' + v.present);
+      const nullAns = wantNaN ? 0 : 1, undefAns = wantNaN ? 1 : 0;
+      const Ln2 = c.newLabel('GNN'), Lu2 = c.newLabel('GNU');
+      c.fn.br(isNull, Ln2, Lu2);
+      c.fn.block(Ln2);
+      c.ins('store ' + resSlot + '+0, ' + nullAns + ' as i64');
+      c.fn.jmp(Le);
+      c.fn.block(Lu2);
+      c.ins('store ' + resSlot + '+0, ' + undefAns + ' as i64');
       c.fn.jmp(Le);
       c.fn.block(Le);
       const out = c.fresh('r'); c.ins(out + ' = load ' + resSlot + '+0 as i64');
@@ -17844,17 +17953,25 @@ export function jsonStrValue(c, v, st, ctx, d) {
       // present=1): stringify the inner value directly
       if (!v.present) return jsonStrValue(c, { reg: v.reg, ty: ty.inner }, st, ctx, d + 1);
       const resSlot = c.fresh('s'); c.ins(resSlot + ' = stack_alloc 8');
-      const has = c.fresh('r'); c.ins(has + ' = ne ' + v.present + ', 0');
-      c.ins('!' + v.present);
+      const has = c.fresh('r'); c.ins(has + ' = eq ' + v.present + ', 1');
       const Lt = c.newLabel('JOT'), Lf = c.newLabel('JOF'), Le = c.newLabel('JOE');
       c.fn.br(has, Lt, Lf);
       c.fn.block(Lt);
+      c.ins('!' + v.present);
       const inner = jsonStrValue(c, { reg: v.reg, ty: ty.inner }, st, ctx, d + 1);
       if (inner.omit) { const ph = c.litStr('null'); c.ins('store ' + resSlot + '+0, ' + ph.reg + ' as ptr'); c.ins('!' + ph.reg); }
       else { c.ins('store ' + resSlot + '+0, ' + inner.reg + ' as ptr'); c.ins('!' + inner.reg); }
       c.fn.jmp(Le);
       c.fn.block(Lf);
       if (v.reg) c.ins('!' + v.reg);
+      // (opt-null-flavor) null stringifies as null at every level; only
+      // undefined-absent omits/panics at top
+      const isNull = c.fresh('r'); c.ins(isNull + ' = eq ' + v.present + ', 2'); c.ins('!' + v.present);
+      const Ln = c.newLabel('JON'), Lu = c.newLabel('JOU');
+      c.fn.br(isNull, Ln, Lu);
+      c.fn.block(Ln);
+      { const ph = c.litStr('null'); c.ins('store ' + resSlot + '+0, ' + ph.reg + ' as ptr'); c.ins('!' + ph.reg); c.fn.jmp(Le); }
+      c.fn.block(Lu);
       if (ctx === 'top') { c.ins('panic(66012)'); }
       else { const ph = c.litStr('null'); c.ins('store ' + resSlot + '+0, ' + ph.reg + ' as ptr'); c.ins('!' + ph.reg); c.fn.jmp(Le); }
       c.fn.block(Le);
