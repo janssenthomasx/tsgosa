@@ -10020,6 +10020,68 @@ export class Ctx {
       return { reg: this.undefSentinel(t), ty: t };
     }
     if (typeKey(val.ty) === typeKey(t)) return val;
+    if (val.ty.k === 'opt' && val.ty.inner.k === 'any' && val.present && t.k !== 'any') {
+      // (x10-any-elem) opt(any) value (spread-extracted any element):
+      // dispatch on present before unboxing. Absent (present 0/2) must
+      // not unbox: the payload register is the 0 sentinel. Present
+      // branch tag-checks the any box: an undefined/null element is
+      // absent-kind for an opt target (present 0/2), JS-converted for
+      // a scalar target; anything else unboxes as before.
+      const innerT = t.k === 'opt' ? t.inner : t;
+      const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+      const pslot = t.k === 'opt' ? (() => { const s2 = this.fresh('s'); this.ins(s2 + ' = stack_alloc 8'); return s2; })() : null;
+      const Le = this.newLabel('OAE');
+      const storeAbsent = (presentWord) => {
+        // presentWord: 0 undefined-absent, 2 null-absent (opt target);
+        // scalar target gets the sentinel / JS null conversion.
+        let z;
+        if (t.k !== 'opt' && presentWord === 2 && (t.k === 'num' || t.k === 'enum')) { z = this.fresh('r'); this.ins(z + ' = 0.0'); }
+        else if (t.k !== 'opt' && presentWord === 2 && t.k === 'bool') z = this.constI64(0);
+        else if (t.k !== 'opt' && presentWord === 2 && t.k === 'str') z = this.litStr('null').reg;
+        else z = this.undefSentinel(innerT);
+        this.ins('store ' + slot + '+0, ' + z + ' as ' + saTy(innerT)); this.ins('!' + z);
+        if (pslot) this.ins('store ' + pslot + '+0, ' + presentWord + ' as i64');
+        this.fn.jmp(Le);
+      };
+      const has = this.fresh('r'); this.ins(has + ' = eq ' + val.present + ', 1');
+      const Lt = this.newLabel('OAT'), Lf = this.newLabel('OAF');
+      this.fn.br(has, Lt, Lf);
+      this.fn.block(Lt);
+      this.ins('!' + val.present);
+      const tag = this.fresh('r'); this.ins(tag + ' = load ' + val.reg + '+0 as i64');
+      const isUndef = this.fresh('r'); this.ins(isUndef + ' = eq ' + tag + ', 4');
+      const Lu = this.newLabel('OAU'), Lnn = this.newLabel('OAN2');
+      this.fn.br(isUndef, Lu, Lnn);
+      this.fn.block(Lu);
+      this.ins('!' + tag); this.ins('!' + val.reg);
+      storeAbsent(0);
+      this.fn.block(Lnn);
+      const isNull = this.fresh('r'); this.ins(isNull + ' = eq ' + tag + ', 3'); this.ins('!' + tag);
+      const Ln = this.newLabel('OAN'), Lp = this.newLabel('OAP');
+      this.fn.br(isNull, Ln, Lp);
+      this.fn.block(Ln);
+      this.ins('!' + val.reg);
+      storeAbsent(2);
+      this.fn.block(Lp);
+      const inner = this.coerce({ reg: val.reg, ty: ANY }, innerT);
+      this.ins('store ' + slot + '+0, ' + inner.reg + ' as ' + saTy(innerT)); this.ins('!' + inner.reg);
+      if (pslot) { this.ins('store ' + pslot + '+0, ' + (inner.present || '1') + ' as i64'); if (inner.present) this.ins('!' + inner.present); }
+      else if (inner.present) this.ins('!' + inner.present);
+      this.fn.jmp(Le);
+      this.fn.block(Lf);
+      const isNullP = this.fresh('r'); this.ins(isNullP + ' = eq ' + val.present + ', 2'); this.ins('!' + val.present);
+      if (val.reg) this.ins('!' + val.reg);
+      const Ln2 = this.newLabel('OAN3'), Lu2 = this.newLabel('OAU2');
+      this.fn.br(isNullP, Ln2, Lu2);
+      this.fn.block(Ln2);
+      storeAbsent(2);
+      this.fn.block(Lu2);
+      storeAbsent(0);
+      this.fn.block(Le);
+      const out = this.fresh('r'); this.ins(out + ' = load ' + slot + '+0 as ' + saTy(innerT));
+      if (pslot) { const pr = this.fresh('r'); this.ins(pr + ' = load ' + pslot + '+0 as i64'); return { reg: out, ty: t, present: pr }; }
+      return { reg: out, ty: t };
+    }
     // (objfield) Dictionaries: a dict is a heap header (see __ts_dict_new),
     // not a fixed-layout object. Only dict<->dict with the same element type
     // is representation-compatible (handled by the typeKey early-return
@@ -13776,7 +13838,13 @@ export function evalArgsSpread(c, fnTy, argNodes) {
       // type, so extractElem's runtime bounds check carries present
       // (0 past the spread end) into coerceArg instead of present=1.
       const et0 = elemTyOf(q.ty, q.idx);
-      const et = (wantTy && wantTy.k === 'opt' && et0.k !== 'opt' && typeKey(et0) === typeKey(wantTy.inner)) ? optT(et0) : et0;
+      // (x10-any-elem) An any element extracts as optT(ANY) regardless of
+      // the parameter: extractElem's bounds check then carries present
+      // (0 past the spread end) instead of yielding the any sentinel
+      // 0 pointer, whose unbox in coerce dereferenced null (CRASH).
+      // coerce's opt(any) dispatch consumes the present word.
+      const et = et0.k === 'any' ? optT(ANY)
+        : (wantTy && wantTy.k === 'opt' && et0.k !== 'opt' && typeKey(et0) === typeKey(wantTy.inner)) ? optT(et0) : et0;
       const elem = extractElem(c, { reg: srcReg, ty: q.ty }, q.idx, et);
       c.ins('!' + srcReg);
       q.idx++;
@@ -13893,7 +13961,11 @@ export function spreadIntoFrom(c, arrSlot, srcVal, elemTy, fromIdx) {
     const iF = c.fresh('r'); c.ins(iF + ' = sitofp ' + i + ' as f64');
     c.ins('!' + i);
     elem = arrIndexRead(c, srcVal, srcTy, { reg: iF, ty: NUM });
-    if (elemTy.k !== 'any' && elem.ty !== elemTy) elem = { reg: elem.reg, ty: elemTy, present: elem.present };
+    // (x10-any-elem) An any element relabelled as the target element
+    // type stored the box pointer as a scalar (build Failed); unbox
+    // through the opt(any) dispatch instead (in-bounds by the loop).
+    if (elem.ty.k === 'any' && elemTy.k !== 'any') elem = c.coerce({ reg: elem.reg, ty: optT(ANY), present: c.constI64(1) }, elemTy);
+    else if (elemTy.k !== 'any' && elem.ty !== elemTy) elem = { reg: elem.reg, ty: elemTy, present: elem.present };
   }
   arrPushVal(c, arrSlot, elem, arrTy);
   const cur = c.fresh('r'); c.ins(cur + ' = load ' + iSlot + '+0 as u64');
@@ -18575,7 +18647,11 @@ export function spreadInto(c, arrSlot, srcVal, elemTy) {
     const iF = c.fresh('r'); c.ins(iF + ' = sitofp ' + i + ' as f64');
     c.ins('!' + i);
     elem = arrIndexRead(c, srcVal, srcTy, { reg: iF, ty: NUM });
-    if (elemTy.k !== 'any' && elem.ty !== elemTy) elem = { reg: elem.reg, ty: elemTy, present: elem.present };
+    // (x10-any-elem) An any element relabelled as the target element
+    // type stored the box pointer as a scalar (build Failed); unbox
+    // through the opt(any) dispatch instead (in-bounds by the loop).
+    if (elem.ty.k === 'any' && elemTy.k !== 'any') elem = c.coerce({ reg: elem.reg, ty: optT(ANY), present: c.constI64(1) }, elemTy);
+    else if (elemTy.k !== 'any' && elem.ty !== elemTy) elem = { reg: elem.reg, ty: elemTy, present: elem.present };
   }
   arrPushVal(c, arrSlot, elem, arrTy);
   const cur = c.fresh('r'); c.ins(cur + ' = load ' + iSlot + '+0 as u64');
