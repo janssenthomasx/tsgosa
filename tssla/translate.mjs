@@ -10231,9 +10231,13 @@ export class Ctx {
         this.ins(out + ' = zext ' + t1 + ' as i64');
         this.ins('!' + t1);
         storeVal(out);
-      } else if (t.k === 'obj' || t.k === 'arr') {
+      } else if (t.k === 'obj' || t.k === 'arr' || t.k === 'fn') {
         // tag guard: a miscast value yields a zero/empty value instead of a wild pointer (016)
-        const want = t.k === 'obj' ? 6 : 5;
+        // (tail-fn) fn joins the guard with boxAny tag 7: a closure value
+        // is a self-contained [env, vt, arity] struct pointer, so the
+        // payload load recovers it intact; a miscast box yields the 0
+        // sentinel instead of payload bits as a wild closure pointer.
+        const want = t.k === 'obj' ? 6 : t.k === 'arr' ? 5 : 7;
         const ok = this.fresh('r'); this.ins(ok + ' = eq ' + tag + ', ' + want); this.ins('!' + tag);
         const Lok = this.newLabel('AOK'), Lbad = this.newLabel('ABAD');
         this.fn.br(ok, Lok, Lbad);
@@ -10243,7 +10247,7 @@ export class Ctx {
         storeVal(pv);
         this.fn.block(Lbad);
         this.ins('!' + val.reg);
-        storeVal(zeroObjArr());
+        storeVal(t.k === 'fn' ? this.undefSentinel(t) : zeroObjArr());
       } else {
         this.ins('!' + tag);
         const v = this.fresh('r');
@@ -14300,23 +14304,17 @@ export function evalArgsSpreadTail(c, fnTy, argNodes) {
   // array from its own index. Only this shape takes the merge path; all
   // other spread calls keep the pull() emission byte-identical.
   const params = fnTy.params;
-  const fnTyOf = (t) => t && (t.k === 'fn' || (t.k === 'opt' && t.inner.k === 'fn') || (t.k === 'arr' && t.elem.k === 'fn'));
-  // A closure boxed as any loses its carried signature and env/self
-  // registers; reject loudly instead of silently miscalling.
-  for (const prm of params) {
-    if (fnTyOf(prm.ty)) throw unsupported('SPREAD_TAIL_FN', 'function-typed parameter with positional args after a runtime-length spread');
-  }
-  for (const a of argNodes) {
-    if (a.type !== 'SpreadElement' && fnTyOf(typeOfExpr(c, a))) {
-      throw unsupported('SPREAD_TAIL_FN', 'function value with positional args after a runtime-length spread');
-    }
-    if (a.type === 'SpreadElement') {
-      const st = typeOfExpr(c, a.argument);
-      if ((st.k === 'arr' || st.k === 'tup') && fnTyOf(elemTyOf(st, 0))) {
-        throw unsupported('SPREAD_TAIL_FN', 'function elements spread before positional args');
-      }
-    }
-  }
+  // (tail-fn, JEV drop_rejects_tag_guard 0.65/0.70) Function-typed
+  // parameters, function values and function-element spreads used to
+  // reject SPREAD_TAIL_FN here, on the theory that a closure boxed as
+  // any loses its carried signature and env/self. It does not: a
+  // closure value is a self-contained struct pointer [env, vt, arity]
+  // and boxAny tags it 7 with the pointer as payload, so it round-trips
+  // through the merged any[] intact; extraction coerces opt(any)->fn
+  // through coerce's any dispatch, whose tag-7 guard yields the closure
+  // pointer (0 for a miscast box). Rest fn[] drains coerce each any
+  // element the same way; an arr<fn> parameter unboxes the tag-5 array
+  // pointer with its elements untouched.
   const arr = buildArray(c, [], ANY);
   const arrSlot = c.fresh('s'); c.ins(arrSlot + ' = stack_alloc 8');
   c.ins('store ' + arrSlot + '+0, ' + arr + ' as ptr'); c.ins('!' + arr);
