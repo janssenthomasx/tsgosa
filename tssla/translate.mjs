@@ -19910,8 +19910,11 @@ export function narrowByTypeof(cur, lit, positive) {
       if (typeNameOf(cur.inner) === lit) return cur.inner;
       return null;
     }
-    if (typeNameOf(cur.inner) === lit) return UNDEF;
-    if (lit === 'undefined') return cur.inner;
+    // (opt-narrow) typeof b !== <inner> leaves undefined OR null
+    // (present 0/2); typeof b !== 'undefined' leaves value OR null
+    // (present 1/2). Neither narrows to a single layout: narrowing to
+    // UNDEF/inner dropped present=2 and a later b === null read the
+    // payload (SILENT). Stay opt; present word stays authoritative.
     return null;
   }
   return null;
@@ -19922,7 +19925,11 @@ export function narrowByNull(cur, kind, positive) {
     if (!kept.length || kept.length === cur.opts.length) return null;
     return kept.length === 1 ? kept[0] : unionT(kept);
   }
-  if (cur.k === 'opt' && kind === 'undef') return positive ? UNDEF : cur.inner;
+  // (opt-narrow) b !== undefined leaves value OR null (present 1/2):
+  // narrowing to inner dropped present=2, later b === null always
+  // false (SILENT; opt string inner CRASH). Stay opt. b === undefined
+  // (present 0) narrowing to UNDEF is sound and kept.
+  if (cur.k === 'opt' && kind === 'undef') return positive ? UNDEF : null;
   return null;
 }
 // ---------------- (mlq) flow-sensitive member narrowing ----------------
@@ -19983,8 +19990,12 @@ export function memberFieldTy(c, e) {
 // member), and unions are not member-narrowed: a union member is boxed,
 // so narrowing it to a payload type would need an unboxing path (like
 // withNarrowed's needsUnbox); that is out of scope for this segment.
-export function memberNarrowFor(mt, impliesNonNull) {
-  if (!mt || !impliesNonNull) return null;
+export function memberNarrowFor(mt, mode) {
+  // (opt-narrow) Only a bare truthy member test proves present=1.
+  // this.b !== null leaves present 0/1 and this.b !== undefined
+  // leaves present 1/2; narrowing either to inner dropped the
+  // present word (SILENT, same family as identifier narrowing).
+  if (!mt || mode !== 'truthy') return null;
   if (mt.k === 'opt') return mt.inner;
   return null;
 }
@@ -20036,7 +20047,7 @@ export function narrowBindings(c, test, whenTrue) {
       const key = memberPathKey(t);
       if (key) {
         const mt = memberFieldTy(c, t);
-        if (mt) { const n = memberNarrowFor(mt, wt); if (n) memberOut.push([key, n, mt]); }
+        if (mt) { const n = memberNarrowFor(mt, wt ? 'truthy' : 'falsy'); if (n) memberOut.push([key, n, mt]); }
       }
       return;
     }
@@ -20065,7 +20076,7 @@ export function narrowBindings(c, test, whenTrue) {
       const key = memberPathKey(mns.node);
       if (key) {
         const mt = memberFieldTy(c, mns.node);
-        if (mt) { const n = memberNarrowFor(mt, !positive); if (n) memberOut.push([key, n, mt]); }
+        if (mt) { const n = memberNarrowFor(mt, 'nulltest'); if (n) memberOut.push([key, n, mt]); }
       }
     }
     const discSide = (a, b) => a.type === 'MemberExpression' && a.object.type === 'Identifier' && b.type === 'Literal' ? { name: a.object.name, field: memberName(a), lit: b.value } : null;
@@ -21486,7 +21497,12 @@ export function genCtorPrologue(c, ci, job) {
         const v = genExpr(c, f.init);
         storeFieldRaw(c, 'self', lay.fields, f, v);
       } else {
-        const z = zeroValue(c, f.ty);
+        // (opt-narrow) An uninitialized opt field is absent: zeroValue
+        // must see the opt type so present=0 is stored. Passing the
+        // inner ty stored the undef sentinel payload with present
+        // defaulting to 1 in storeFieldRaw, so this.b === undefined
+        // was always false and the field read back NaN (SILENT).
+        const z = zeroValue(c, fieldIsOpt(f) ? optT(f.ty) : f.ty);
         if (z) storeFieldRaw(c, 'self', lay.fields, f, z);
       }
     }
