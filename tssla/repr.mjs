@@ -1,35 +1,39 @@
 // tssla/repr.mjs -- representation table for slot absent/null encodings.
-// Machine-readable form of MATRIX-GAPS.md section 1 (baseline main
-// d81b9c01). Consumers should converge on isAbsent/materializeAbsent
-// instead of open-coding sentinel tests per slot kind.
+// Machine-readable form of MATRIX-GAPS.md section 1. Consumers converge
+// on isAbsent/materializeAbsent instead of open-coding sentinel tests
+// per slot kind (repr-matrix segment, JEV table_driven 1.0/1.0,
+// scalar second_sentinel 0.83/0.85, date register_only 0.50/0.56).
 //
 // Encoding summary:
-//   num/enum : f64, absent = quiet NaN payload 1 (UNDEF_NUM_BITS),
-//              null has no encoding (coerces to 0.0 / sentinel)
-//   bool     : i64, absent = -1, null coerces to 0 (= false, registered)
-//   str      : ptr, absent = 0, null = literal 'null' (registered)
+//   num/enum : f64, absent = quiet NaN payload 1, null = payload 2
+//   bool     : i64, absent = -1, null = -2 (0 false, 1 true)
+//   str      : ptr, absent = 0, null = 1 (like ptr kinds)
 //   ptr kinds: ptr, absent = 0, null = 1
+//   date     : f64 ms, absent/null both epoch 0 (registered, JEV
+//              register_only; consumers cannot distinguish)
 //   opt      : 16B [payload, present i64 @+8], present 1/0/2 =
 //              value / undefined-absent / null-absent
 //   any      : ptr to [tag i64 @+0, payload], tag 3 = null, 4 = undefined,
 //              reg 0 = legacy absent sentinel
 //   union    : ptr to [member tag i64 @+0, payload]; absent/null without
 //              a matching member is a payload sentinel under a member tag
-//              (unknown cells in the matrix, pending differential probes)
-//   date     : not yet inventoried (absent TRAP registered)
 
 export const PTR_KINDS = ['arr', 'obj', 'cls', 'fn', 'dict', 'set', 'tup', 'sym'];
 
+// quiet NaN payloads (decimal u64 bit patterns, as emitted in SA text)
+export const UNDEF_NUM_BITS = '9221120237041090561'; // payload 1
+export const NULL_NUM_BITS = '9221120237041090562'; // payload 2
+
 export const REPR = {
-  num:  { width: 8, absent: 'undef-nan', null: 'coerce-0', present: null },
-  enum: { width: 8, absent: 'undef-nan', null: 'coerce-0', present: null },
-  bool: { width: 8, absent: -1, null: 'coerce-0', present: null },
-  str:  { width: 8, absent: 0, null: "literal-'null'", present: null },
+  num:  { width: 8, absent: 'undef-nan', absentBits: UNDEF_NUM_BITS, null: 'null-nan', nullBits: NULL_NUM_BITS, present: null },
+  enum: { width: 8, absent: 'undef-nan', absentBits: UNDEF_NUM_BITS, null: 'null-nan', nullBits: NULL_NUM_BITS, present: null },
+  bool: { width: 8, absent: -1, null: -2, present: null },
+  str:  { width: 8, absent: 0, null: 1, present: null },
   ptr:  { width: 8, absent: 0, null: 1, present: null },
+  date: { width: 8, absent: 'epoch0-registered', null: 'epoch0-registered', present: null },
   opt:  { width: 16, absent: 'present=0', null: 'present=2', present: { offset: 8, width: 8, tristate: [1, 0, 2] } },
   any:  { width: 8, absent: 'tag4|reg0', null: 'tag3', present: { offset: 0, width: 8, field: 'tag' } },
   union:{ width: 8, absent: 'payload-sentinel', null: 'payload-sentinel', present: { offset: 0, width: 8, field: 'member-tag' } },
-  date: { width: null, absent: 'unknown', null: 'unknown', present: null },
 };
 
 export function slotClass(kind) {
@@ -41,7 +45,7 @@ export function slotClass(kind) {
 // probe is the already-loaded discriminator for the slot:
 //   num/enum: f64 value; bool/str/ptr: i64 register value;
 //   opt: present word; any: tag (or 0 for legacy reg-0 sentinel,
-//   pass tag=null with regZero=true); union/date: not yet decidable
+//   pass tag=null with regZero=true); union/date: not decidable
 //   from the discriminator alone -> returns undefined (unknown cell).
 export function isAbsent(kind, probe, opts = {}) {
   const cls = slotClass(kind);
@@ -50,13 +54,18 @@ export function isAbsent(kind, probe, opts = {}) {
       if (!Number.isNaN(probe)) return null;
       const bits = new DataView(new ArrayBuffer(8));
       bits.setFloat64(0, probe);
-      return bits.getBigUint64(0) === 0x7ff8000000000001n ? 'undefined' : null;
+      const b = bits.getBigUint64(0);
+      if (b === BigInt(UNDEF_NUM_BITS)) return 'undefined';
+      if (b === BigInt(NULL_NUM_BITS)) return 'null';
+      return null;
     }
-    case 'bool': return probe === -1 ? 'undefined' : null;
-    case 'str': return probe === 0 ? 'undefined' : null;
-    case 'ptr':
-      if (probe === 0) return 'undefined';
-      if (probe === 1) return 'null';
+    case 'bool':
+      if (probe === REPR.bool.absent) return 'undefined';
+      if (probe === REPR.bool.null) return 'null';
+      return null;
+    case 'str': case 'ptr':
+      if (probe === REPR[cls].absent) return 'undefined';
+      if (probe === REPR[cls].null) return 'null';
       return null;
     case 'opt':
       if (probe === 0) return 'undefined';
@@ -68,31 +77,30 @@ export function isAbsent(kind, probe, opts = {}) {
       if (probe === 3) return 'null';
       return null;
     default:
-      return undefined; // union/date: unknown, differential probe first
+      return undefined; // union/date: unknown or registered epoch0
   }
 }
 
 // materializeAbsent(kind, absentKind) -> descriptor of what a producer
 // must emit for an absent value entering a slot of this kind. The
-// translator maps the descriptor to its own emission helpers
-// (undefSentinel/nullSentinel/boxAny/present store).
+// translator maps the descriptor to its own emission helpers.
 export function materializeAbsent(kind, absentKind) {
   const cls = slotClass(kind);
   const undef = absentKind === 'undefined';
   switch (cls) {
     case 'num': case 'enum':
-      return undef ? { emit: 'undefSentinel' } : { emit: 'const-f64', value: 0.0 };
+      return { emit: 'nan-bits', bits: undef ? UNDEF_NUM_BITS : NULL_NUM_BITS };
     case 'bool':
-      return undef ? { emit: 'const-i64', value: -1 } : { emit: 'const-i64', value: 0 };
-    case 'str':
-      return undef ? { emit: 'const-i64', value: 0 } : { emit: 'litStr', value: 'null' };
-    case 'ptr':
-      return { emit: 'const-i64', value: undef ? 0 : 1 };
+      return { emit: 'const-i64', value: undef ? REPR.bool.absent : REPR.bool.null };
+    case 'str': case 'ptr':
+      return { emit: 'const-i64', value: undef ? REPR[cls].absent : REPR[cls].null };
+    case 'date':
+      return { emit: 'const-f64', value: 0.0 }; // registered epoch0
     case 'opt':
       return { emit: 'present-store', present: undef ? 0 : 2, payload: 'inner-sentinel' };
     case 'any':
       return { emit: 'boxAny', tag: undef ? 4 : 3 };
     default:
-      return { emit: 'unknown' }; // union/date pending probes
+      return { emit: 'unknown' }; // union pending member dispatch
   }
 }
