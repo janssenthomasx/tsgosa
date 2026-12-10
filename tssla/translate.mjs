@@ -13037,7 +13037,30 @@ export function binaryOp(c, op, l, r) {
       default: throw unsupported('BINOP', op);
     }
     c.ins('!' + l.reg); c.ins('!' + r.reg);
-    return { reg: out, ty: NUM };
+    // (typed-oob-write, JEV canonicalize_result 0.56/0.50) Arithmetic on
+    // an absent opt payload propagates the sentinel NaN bit pattern;
+    // the result is a present JS NaN (undefined + 1), so canonicalize
+    // sentinel bits to plain NaN -- sentinel marks stored absence only.
+    const bits = c.fresh('r');
+    c.ins(bits + ' = bitcast ' + out + ' as u64');
+    const isSent = c.fresh('r');
+    c.ins(isSent + ' = eq ' + bits + ', ' + UNDEF_NUM_BITS);
+    c.ins('!' + bits);
+    const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
+    const Lc = c.newLabel('BNC'), Lk = c.newLabel('BNK'), Lm = c.newLabel('BNM');
+    c.fn.br(isSent, Lc, Lk);
+    c.fn.block(Lc);
+    c.ins('!' + out);
+    const cb = c.fresh('r'); c.ins(cb + ' = 9221120237041090560');
+    const cv = c.fresh('r'); c.ins(cv + ' = bitcast ' + cb + ' as f64'); c.ins('!' + cb);
+    c.ins('store ' + slot + '+0, ' + cv + ' as f64'); c.ins('!' + cv);
+    c.fn.jmp(Lm);
+    c.fn.block(Lk);
+    c.ins('store ' + slot + '+0, ' + out + ' as f64'); c.ins('!' + out);
+    c.fn.jmp(Lm);
+    c.fn.block(Lm);
+    const res = c.fresh('r'); c.ins(res + ' = load ' + slot + '+0 as f64');
+    return { reg: res, ty: NUM };
   }
   if (lk === 'bool' && rk === 'bool') {
     if (op === '&' || op === '|') {
@@ -13683,10 +13706,43 @@ export function memberTarget(c, node, base) {
   }
   if (bt.k === 'arr' || bt.k === 'tup') {
     if (!node.computed) throw unsupported('ARR_MEMBER_WRITE', mn);
+    // (typed-oob-write, JEV realloc_writeback 1.0/1.0) A positive OOB
+    // index write may realloc the array (__ts_arr_grow); the grown pointer
+    // must land back in the array expression's own slot (var/field/param,
+    // alias origin via resolvePushTarget, same as push) and read-after-
+    // write must see it, so the base lives in a slot cell here.
+    const bslot = c.fresh('s'); c.ins(bslot + ' = stack_alloc 8');
+    c.ins('store ' + bslot + '+0, ' + base.reg + ' as ptr');
+    if (!base.borrow) c.ins('!' + base.reg);
+    const loadBase = () => { const b = c.fresh('r'); c.ins(b + ' = load ' + bslot + '+0 as ptr'); return b; };
     return {
-      ty: bt.k === 'arr' ? bt.elem : ANY, baseReg: base.borrow ? null : base.reg, idxNode: node.property, isIndex: true, arrTy: bt,
-      read: () => { const idx = genExpr(c, node.property); return arrIndexRead(c, base, bt, idx); },
-      write: (val) => { const idx = genExpr(c, node.property); arrIndexWrite(c, base, bt, idx, val); },
+      ty: bt.k === 'arr' ? bt.elem : ANY, baseReg: null, idxNode: node.property, isIndex: true, arrTy: bt,
+      read: () => {
+        const idx = genExpr(c, node.property);
+        const b = loadBase();
+        const out = arrIndexRead(c, { reg: b, ty: bt }, bt, idx);
+        c.ins('!' + b);
+        return out;
+      },
+      write: (val) => {
+        const idx = genExpr(c, node.property);
+        const b = loadBase();
+        const wb = (grown) => {
+          const z1 = c.fresh('r'); c.ins(z1 + ' = 0');
+          const dup = c.fresh('r'); c.ins(dup + ' = ptr_add ' + grown + ', ' + z1); c.ins('!' + z1);
+          c.ins('store ' + bslot + '+0, ' + dup + ' as ptr'); c.ins('!' + dup);
+          if (bt.k === 'arr' && isPureLvalue(node.object)) {
+            const z2 = c.fresh('r'); c.ins(z2 + ' = 0');
+            const dup2 = c.fresh('r'); c.ins(dup2 + ' = ptr_add ' + grown + ', ' + z2); c.ins('!' + z2);
+            const t = resolvePushTarget(c, node.object);
+            t.write({ reg: dup2, ty: bt });
+            if (t.baseReg) c.ins('!' + t.baseReg);
+          }
+          c.ins('!' + grown);
+        };
+        arrIndexWrite(c, { reg: b, ty: bt }, bt, idx, val, wb);
+        c.ins('!' + b);
+      },
     };
   }
   if (bt.k === 'any') throw unsupported('ANY_ESCAPE', 'member write on any (6-7)');
@@ -13792,15 +13848,40 @@ export function arrIndexRead(c, base, bt, idx) {
     c.ins('!' + o2);
     const v = c.fresh('r');
     c.ins(v + ' = load ' + p + '+0 as ' + saTyVal(elem));
-    c.ins('store ' + slot + '+0, ' + v + ' as ' + saTyVal(elem)); c.ins('!' + v);
+    c.ins('store ' + slot + '+0, ' + v + ' as ' + saTyVal(elem));
     if (elem.k === 'opt') {
       // (cxxiv-fix, store_present) opt elements carry presence in the
       // slot (payload +0, present i64 +8); the read rebuilds it.
       const pr = c.fresh('r');
       c.ins(pr + ' = load ' + p + '+8 as i64');
       c.ins('store ' + pslot + '+0, ' + pr + ' as i64'); c.ins('!' + pr);
+      c.ins('!' + v);
     } else {
-      c.ins('store ' + pslot + '+0, 1 as i64');
+      // (typed-oob-write, JEV sentinel_present 0.97/0.97) Holes left by
+      // a grow write are in-bounds but hold the undef sentinel; present
+      // is sentinel comparison, not constant 1 (explicit canonical NaN /
+      // false stay present; date f64 epoch 0 is a real value, present=1
+      // and date holes stay registered).
+      const effK = elem.k === 'lit' && elem.base ? elem.base.k : elem.k;
+      if (effK === 'num' || effK === 'enum') {
+        const bits = c.fresh('r');
+        c.ins(bits + ' = bitcast ' + v + ' as u64');
+        const pr = c.fresh('r');
+        c.ins(pr + ' = ne ' + bits + ', ' + UNDEF_NUM_BITS);
+        c.ins('!' + bits);
+        c.ins('store ' + pslot + '+0, ' + pr + ' as i64'); c.ins('!' + pr);
+      } else if (effK === 'bool') {
+        const pr = c.fresh('r');
+        c.ins(pr + ' = ne ' + v + ', -1');
+        c.ins('store ' + pslot + '+0, ' + pr + ' as i64'); c.ins('!' + pr);
+      } else if (effK === 'date' || effK === 'void') {
+        c.ins('store ' + pslot + '+0, 1 as i64');
+      } else {
+        const pr = c.fresh('r');
+        c.ins(pr + ' = ne ' + v + ', 0');
+        c.ins('store ' + pslot + '+0, ' + pr + ' as i64'); c.ins('!' + pr);
+      }
+      c.ins('!' + v);
     }
     c.ins('!' + p);
   }
@@ -13817,14 +13898,37 @@ export function arrIndexRead(c, base, bt, idx) {
   if (pslot) { const pr = c.fresh('r'); c.ins(pr + ' = load ' + pslot + '+0 as i64'); return { reg: out, ty: elem.k === 'opt' ? elem : optT(elem), present: pr }; }
   return { reg: out, ty: elem };
 }
-export function arrIndexWrite(c, base, bt, idx, val) {
+export function arrIndexWrite(c, base, bt, idx, val, wb) {
   // (pidx-census) see arrIndexRead: an any index is a tagged-pair pointer.
   if (idx.ty.k === 'any') throw unsupported('ANY_ESCAPE', 'array index of any type (6-7)');
   val = c.coerce(val, bt.k === 'arr' ? bt.elem : ANY);
   const ii = c.fresh('r');
   c.ins(ii + ' = fptosi ' + idx.reg + ' as i64');
+  // (typed-oob-write, JEV drop_write 0.9/0.9) Mirror the read integer
+  // check: fractional/NaN indices truncate/garbage under fptosi alone,
+  // and a negative index stored into the header cap slot (len read 0).
+  // JS sets an invisible named property for such writes; drop the store.
+  const fv = c.fresh('r'); c.ins(fv + ' = sitofp ' + ii + ' as f64');
+  const isInt = c.fresh('r'); c.ins(isInt + ' = fcmp_eq ' + fv + ', ' + idx.reg);
+  c.ins('!' + fv);
   c.ins('!' + idx.reg);
+  const nonneg = c.fresh('r'); c.ins(nonneg + ' = sge ' + ii + ', 0');
+  const valid = c.fresh('r'); c.ins(valid + ' = and ' + isInt + ', ' + nonneg);
+  c.ins('!' + isInt); c.ins('!' + nonneg);
+  const dropVal = () => { c.ins('!' + val.reg); if (val.present) c.ins('!' + val.present); };
   if (bt.k === 'tup') {
+    // (typed-oob-write, JEV guard_drop 0.58/0.60) Tuples have no header
+    // or capacity; an OOB tuple write stored past the allocation.
+    const ult = c.fresh('r'); c.ins(ult + ' = ult ' + ii + ', ' + bt.elems.length);
+    const ok = c.fresh('r'); c.ins(ok + ' = and ' + valid + ', ' + ult);
+    c.ins('!' + valid); c.ins('!' + ult);
+    const Lw = c.newLabel('AWW'), Ls = c.newLabel('AWS'), Le = c.newLabel('AWE');
+    c.fn.br(ok, Lw, Ls);
+    c.fn.block(Ls);
+    c.ins('!' + ii);
+    dropVal();
+    c.fn.jmp(Le);
+    c.fn.block(Lw);
     const eo = c.fresh('r');
     c.ins(eo + ' = mul ' + ii + ', 8');
     c.ins('!' + ii);
@@ -13833,49 +13937,114 @@ export function arrIndexWrite(c, base, bt, idx, val) {
     c.ins('!' + eo);
     c.ins('store ' + p + '+0, ' + val.reg + ' as ' + saTy(val.ty));
     c.ins('!' + p);
-    c.ins('!' + val.reg);
-    if (val.present) c.ins('!' + val.present);
+    dropVal();
+    c.fn.jmp(Le);
+    c.fn.block(Le);
     return;
   }
-  // len = max(len, idx+1); capacity is guaranteed by literal sizing / push
-  const len = c.fresh('r');
-  c.ins(len + ' = load ' + base.reg + '+0 as u64');
-  const need = c.fresh('r');
-  c.ins(need + ' = uge ' + ii + ', ' + len);
-  const Lg = c.newLabel('AWG'), Lm = c.newLabel('AWM'), Le = c.newLabel('AWE');
-  c.fn.br(need, Lg, Le);
-  c.fn.block(Le);
-  c.ins('!' + len);
-  c.fn.jmp(Lm);
-  c.fn.block(Lg);
-  const nlen = c.fresh('r');
-  c.ins(nlen + ' = add ' + ii + ', 1');
-  c.ins('store ' + base.reg + '+0, ' + nlen + ' as u64');
-  c.ins('!' + nlen);
-  c.ins('!' + len);
-  c.fn.jmp(Lm);
-  c.fn.block(Lm);
+  // (typed-oob-write, JEV realloc_writeback 1.0/1.0 + undef_fill
+  // 0.98/0.98) Positive OOB write: grow capacity by __ts_arr_grow until
+  // cap > idx (realloc; wb lands the grown pointer back in the target
+  // slot, internal callers write idx < cap and never take this path),
+  // fill holes [len, idx) with the elem undefined sentinel, len = idx+1.
   const st = arrElemStride(bt.elem);
-  const eo = c.fresh('r');
-  c.ins(eo + ' = mul ' + ii + ', ' + st);
+  const bslot = c.fresh('s'); c.ins(bslot + ' = stack_alloc 8');
+  c.ins('store ' + bslot + '+0, ' + base.reg + ' as ptr');
+  const Ld = c.newLabel('AWD'), Lsk = c.newLabel('AWSK'), Lend = c.newLabel('AWEND');
+  c.fn.br(valid, Ld, Lsk);
+  c.fn.block(Lsk);
   c.ins('!' + ii);
-  const o2 = c.fresh('r');
-  c.ins(o2 + ' = add ' + eo + ', 16');
-  c.ins('!' + eo);
-  const p = c.fresh('r');
-  c.ins(p + ' = ptr_add ' + base.reg + ', ' + o2);
-  c.ins('!' + o2);
+  dropVal();
+  c.fn.jmp(Lend);
+  c.fn.block(Ld);
+  const Lc = c.newLabel('AWC'), Lg = c.newLabel('AWG'), Lf = c.newLabel('AWF');
+  c.fn.jmp(Lc);
+  c.fn.block(Lc);
+  const cur0 = c.fresh('r'); c.ins(cur0 + ' = load ' + bslot + '+0 as ptr');
+  const cap = c.fresh('r'); c.ins(cap + ' = load ' + cur0 + '+8 as u64');
+  const need = c.fresh('r'); c.ins(need + ' = uge ' + ii + ', ' + cap);
+  c.ins('!' + cap);
+  c.fn.br(need, Lg, Lf);
+  c.fn.block(Lg);
+  const grown = c.fresh('r');
+  c.ins(grown + ' = call @__ts_arr_grow(' + cur0 + ', ' + st + ')');
+  c.ins('!' + cur0);
+  const zg = c.fresh('r'); c.ins(zg + ' = 0');
+  const gdup = c.fresh('r'); c.ins(gdup + ' = ptr_add ' + grown + ', ' + zg); c.ins('!' + zg);
+  c.ins('store ' + bslot + '+0, ' + gdup + ' as ptr'); c.ins('!' + gdup);
+  if (wb) wb(grown); else c.ins('!' + grown);
+  c.fn.jmp(Lc);
+  c.fn.block(Lf);
+  c.ins('!' + cur0);
+  const cur = c.fresh('r'); c.ins(cur + ' = load ' + bslot + '+0 as ptr');
+  const len = c.fresh('r'); c.ins(len + ' = load ' + cur + '+0 as u64');
+  const beyond = c.fresh('r'); c.ins(beyond + ' = uge ' + ii + ', ' + len);
+  const Lfill = c.newLabel('AWFILL'), Lstore = c.newLabel('AWSTORE'), Lstore2 = c.newLabel('AWSTORE2');
+  c.fn.br(beyond, Lfill, Lstore);
+  c.fn.block(Lstore);
+  c.ins('!' + len);
+  c.fn.jmp(Lstore2);
+  c.fn.block(Lfill);
+  const islot = c.fresh('s'); c.ins(islot + ' = stack_alloc 8');
+  c.ins('store ' + islot + '+0, ' + len + ' as u64');
+  c.ins('!' + len);
+  const Lhc = c.newLabel('AWHC'), Lhb = c.newLabel('AWHB'), Lhd = c.newLabel('AWHD');
+  c.fn.jmp(Lhc);
+  c.fn.block(Lhc);
+  const hi = c.fresh('r'); c.ins(hi + ' = load ' + islot + '+0 as u64');
+  const more = c.fresh('r'); c.ins(more + ' = ult ' + hi + ', ' + ii);
+  c.fn.br(more, Lhb, Lhd);
+  c.fn.block(Lhb);
+  const hp = elemPtrReg(c, cur, hi, bt.elem);
+  const z = undefValue(c, bt.elem);
+  c.ins('store ' + hp + '+0, ' + z.reg + ' as ' + saTyVal(bt.elem));
+  c.ins('!' + z.reg);
+  if (bt.elem.k === 'opt') c.ins('store ' + hp + '+8, 0 as i64');
+  if (z.present) c.ins('!' + z.present);
+  c.ins('!' + hp);
+  const hi2 = c.fresh('r'); c.ins(hi2 + ' = load ' + islot + '+0 as u64');
+  const hnx = c.fresh('r'); c.ins(hnx + ' = add ' + hi2 + ', 1'); c.ins('!' + hi2);
+  c.ins('store ' + islot + '+0, ' + hnx + ' as u64'); c.ins('!' + hnx);
+  c.fn.jmp(Lhc);
+  c.fn.block(Lhd);
+  c.ins('!' + hi);
+  const nlen = c.fresh('r'); c.ins(nlen + ' = add ' + ii + ', 1');
+  c.ins('store ' + cur + '+0, ' + nlen + ' as u64');
+  c.ins('!' + nlen);
+  c.fn.jmp(Lstore2);
+  c.fn.block(Lstore2);
+  const p = elemPtrReg(c, cur, ii, bt.elem);
   c.ins('store ' + p + '+0, ' + val.reg + ' as ' + saTyVal(bt.elem));
   if (bt.elem.k === 'opt') {
     // (cxxiv-fix, store_present) store the presence alongside the payload.
-    // val was coerced to the opt element type, so it carries present.
     const pr = val.present || c.constI64(1);
     c.ins('store ' + p + '+8, ' + pr + ' as i64');
     c.ins('!' + pr);
-    // pr is val.present when it exists, already dropped; do not drop again
   } else if (val.present) c.ins('!' + val.present);
   c.ins('!' + p);
   c.ins('!' + val.reg);
+  c.ins('!' + cur);
+  c.fn.jmp(Lend);
+  c.fn.block(Lend);
+}
+
+export function dupValue(c, v) {
+  const d = c.fresh('r');
+  const sty = saTyVal(v.ty);
+  if (sty === 'f64') {
+    const b = c.fresh('r'); c.ins(b + ' = bitcast ' + v.reg + ' as u64');
+    c.ins(d + ' = bitcast ' + b + ' as f64'); c.ins('!' + b);
+  } else if (sty === 'ptr') {
+    const z = c.fresh('r'); c.ins(z + ' = 0');
+    c.ins(d + ' = ptr_add ' + v.reg + ', ' + z); c.ins('!' + z);
+  } else {
+    c.ins(d + ' = add ' + v.reg + ', 0');
+  }
+  if (v.present) {
+    const pr = c.fresh('r'); c.ins(pr + ' = add ' + v.present + ', 0');
+    return { reg: d, ty: v.ty, present: pr };
+  }
+  return { reg: d, ty: v.ty };
 }
 export function genAssign(c, e) {
   if ((e.left.type === 'ArrayPattern' || e.left.type === 'ObjectPattern') && e.operator === '=') {
@@ -13903,6 +14072,10 @@ export function genAssign(c, e) {
     else if (e.right.type === 'ArrayExpression' && __at && (__at.k === 'arr' || __at.k === 'tup')) v = genArrayLiteral(c, e.right, __at);
     else v = genExpr(c, e.right);
     excRouteIfThrown(c, v);
+    // (typed-oob-write, JEV dup_rhs 0.94/0.92) Assignment value is the
+    // RHS; read-back of an invalid index is undefined, not the RHS.
+    let idxOut = null;
+    if (t.isIndex) { v = c.coerce(v, t.ty); idxOut = dupValue(c, v); }
     t.write(v);
     // (hashmap E9) keep the alias origin in sync with plain assignment:
     // assigning an array element/field read (re-)establishes the alias;
@@ -13915,6 +14088,10 @@ export function genAssign(c, e) {
         else delete __info.aliasOrigin;
       }
     }
+    if (idxOut) {
+      if (t.baseReg) c.ins('!' + t.baseReg);
+      return idxOut;
+    }
     const out = t.read();
     if (t.baseReg) c.ins('!' + t.baseReg);
     return out;
@@ -13924,7 +14101,12 @@ export function genAssign(c, e) {
   const r = genExpr(c, e.right);
   const nv = binaryOp(c, op, cur, r);
   excRouteIfThrown(c, nv);
+  const idxOut = t.isIndex ? dupValue(c, nv) : null;
   t.write(nv);
+  if (idxOut) {
+    if (t.baseReg) c.ins('!' + t.baseReg);
+    return idxOut;
+  }
   const out = t.read();
   if (t.baseReg) c.ins('!' + t.baseReg);
   return out;
