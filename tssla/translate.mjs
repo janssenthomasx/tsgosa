@@ -159,7 +159,7 @@ function bridgeWidenLit(ty) {
   }
   return ty;
 }
-const BRIDGE_WIDEN_EXPR = new Set(['Literal', 'TemplateLiteral']);
+const BRIDGE_WIDEN_EXPR = new Set(['Literal', 'TemplateLiteral', 'TSSatisfiesExpression']); // (d29-reg) satisfies keeps the narrow own type; a literal leaf under it widens like a plain literal initializer
 export function bridgeQueryType(c, node) {
   // Returns the bridge-mapped `ty` for the oxc node, or null when the bridge
   // path does not apply (the node carries no span -- e.g. a
@@ -10402,6 +10402,44 @@ export class Ctx {
         return { reg: b, ty: t };
       }
     }
+    if (opts && opts.asStrDispatch && t.k === 'str' && val.ty.k === 'union' && arrElemContained(val.ty, t)) {
+      // (d29-reg) Scalar union `as string` (or an object field so narrowed
+      // through the obj rebuild): every scalar member converts provably,
+      // the same tag dispatch the (cxxix) array-element conversion uses.
+      // Only under the explicit-`as` flag: a plain union->string coercion
+      // keeps the DR4 loud reject below.
+      return unionToStr(this, val);
+    }
+    if (opts && opts.asStrDispatch && t.k === 'str' && val.ty.k === 'opt' && arrElemContained(val.ty, t)) {
+      // (d29-reg) opt `as string`: present converts, absence is the
+      // present-tristate word ("null" for 2, "undefined" for 0), mirroring
+      // rebuildArrayElems' opt->string dispatch.
+      if (!val.present) return this.toStr({ reg: val.reg, ty: val.ty.inner });
+      const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+      const has = this.fresh('r'); this.ins(has + ' = eq ' + val.present + ', 1');
+      const Lt = this.newLabel('OAST'), Lf = this.newLabel('OASF'), Le = this.newLabel('OASE');
+      this.fn.br(has, Lt, Lf);
+      this.fn.block(Lt);
+      this.ins('!' + val.present);
+      const sv = this.toStr({ reg: val.reg, ty: val.ty.inner });
+      this.ins('store ' + slot + '+0, ' + sv.reg + ' as ptr'); this.ins('!' + sv.reg);
+      this.fn.jmp(Le);
+      this.fn.block(Lf);
+      if (val.reg) this.ins('!' + val.reg);
+      const isNull = this.fresh('r'); this.ins(isNull + ' = eq ' + val.present + ', 2'); this.ins('!' + val.present);
+      const Ln = this.newLabel('OASN'), Lu = this.newLabel('OASU');
+      this.fn.br(isNull, Ln, Lu);
+      this.fn.block(Ln);
+      const sn = this.litStr('null');
+      this.ins('store ' + slot + '+0, ' + sn.reg + ' as ptr'); this.ins('!' + sn.reg);
+      this.fn.jmp(Le);
+      this.fn.block(Lu);
+      const su = this.litStr('undefined');
+      this.ins('store ' + slot + '+0, ' + su.reg + ' as ptr'); this.ins('!' + su.reg);
+      this.fn.block(Le);
+      const out = this.fresh('r'); this.ins(out + ' = load ' + slot + '+0 as ptr');
+      return { reg: out, ty: STR };
+    }
     if (val.ty.k === 'union' && t.k !== 'union' && t.k !== 'any' && t.k !== 'opt') {
       // DR4 (extended): a union-box coercion to any non-union target must not
       // blindly read the payload: with no tag check the wrong member's payload
@@ -10444,7 +10482,7 @@ export class Ctx {
           this.ins(fv + ' = load ' + val.reg + '+' + soff + ' as ' + saTy(fieldInner(sf)));
           let fp = null;
           if (fieldIsOpt(sf)) { fp = this.fresh('r'); this.ins(fp + ' = load ' + val.reg + '+' + (soff + 8) + ' as i64'); }
-          const cv = this.coerce({ reg: fv, ty: fieldIsOpt(sf) ? optT(fieldInner(sf)) : sf.ty, present: fp }, fieldIsOpt(tf) ? optT(fieldInner(tf)) : tf.ty);
+          const cv = this.coerce({ reg: fv, ty: fieldIsOpt(sf) ? optT(fieldInner(sf)) : sf.ty, present: fp }, fieldIsOpt(tf) ? optT(fieldInner(tf)) : tf.ty, opts);
           this.ins('store ' + out + '+' + off + ', ' + cv.reg + ' as ' + saTy(fieldInner(tf)));
           this.ins('!' + cv.reg);
           if (fieldIsOpt(tf)) { this.ins('store ' + out + '+' + (off + 8) + ', ' + (cv.present || '1') + ' as i64'); if (cv.present) this.ins('!' + cv.present); }
@@ -12006,12 +12044,93 @@ export function genExpr(c, e) {
       // silent). Route through coerce's union->union tag dispatch;
       // unmappable members reject UNION_COERCE there.
       if (v.ty.k === 'union' && target.k === 'union' && typeKey(v.ty) !== typeKey(target)) return c.coerce(v, target);
+      // (d29-reg, JEV contained_dispatch_reject_rest 0.97/0.97,
+      // route_coerce_rebuild 0.96/0.94) The remaining d29 registrations
+      // were silent relabels here: scalar union `as` scalar (garbage /
+      // build TRAP), object field `as` narrowing, concrete cross-kind
+      // scalar `as`. Same B caliber as the array-element fix: a target
+      // that can hold every source member converts by tag dispatch
+      // (string target), anything else rejects loudly ANY_ESCAPE.
+      // any-source keeps the explicit unsafe gate above (JEV keep_gate
+      // 0.83/0.82; oracle internal any flows depend on it).
+      if (typeKey(v.ty) !== typeKey(target)) {
+        const scalarT = k => k === 'num' || k === 'str' || k === 'bool' || k === 'null' || k === 'undef' || k === 'enum' || k === 'lit';
+        if (v.ty.k === 'obj' && target.k === 'obj') {
+          // Field type/offset change or an added field is not a relabel:
+          // rebuild through coerce (uncontained field rejects via DR4,
+          // contained string field converts under asStrDispatch, added
+          // field zero-fills). Pure field-drop at identical offsets
+          // stays a relabel so aliasing is preserved.
+          const needsRebuild = target.fields.some((tf, ti) => {
+            const si = tf.symId != null ? v.ty.fields.findIndex(f => f.symId === tf.symId) : findField(v.ty.fields, tf.name);
+            if (si < 0) return true;
+            const sf = v.ty.fields[si];
+            return typeKey(sf.ty) !== typeKey(tf.ty) || fieldOffset(v.ty.fields, si) !== fieldOffset(target.fields, ti);
+          });
+          if (needsRebuild) {
+            for (const tf of target.fields) {
+              const si = tf.symId != null ? v.ty.fields.findIndex(f => f.symId === tf.symId) : findField(v.ty.fields, tf.name);
+              if (si < 0 && !fieldIsOpt(tf)) throw unsupported('ANY_ESCAPE', 'object as adds required field ' + tf.name + ' with no source value (d29-reg B caliber, 6-7)');
+              // Only scalar/union/opt field pairs blind-bitcast in the
+              // rebuild; tp/complex fields keep their existing paths
+              // (oracle m_lq: {value:item} as Node<T> flipped OK->REJECT
+              // when this check covered tp fields).
+              const sfk = si >= 0 ? v.ty.fields[si].ty.k : null;
+              const scalarish = k => k === 'num' || k === 'str' || k === 'bool' || k === 'null' || k === 'undef' || k === 'enum' || k === 'lit' || k === 'union' || k === 'opt';
+              if (si >= 0 && scalarish(sfk) && scalarish(tf.ty.k) && !arrElemContained(v.ty.fields[si].ty, tf.ty)) throw unsupported('ANY_ESCAPE', 'object field ' + tf.name + ' type cannot be held by target field type (d29-reg B caliber, 6-7)');
+            }
+            return c.coerce(v, target, { asStrDispatch: true });
+          }
+        } else if ((v.ty.k === 'union' || v.ty.k === 'opt') && scalarT(target.k)) {
+          if (!arrElemContained(v.ty, target)) throw unsupported('ANY_ESCAPE', v.ty.k + ' value as ' + target.k + ' cannot hold every member (d29-reg B caliber, 6-7)');
+          if (target.k === 'str') return c.coerce(v, target, { asStrDispatch: true });
+          // Contained non-string: every member shares the target kind,
+          // so the payload slot already holds the target representation.
+          return c.coerce({ ...v, knownMember: target }, target);
+        } else if (v.ty.k === 'union' && target.k === 'opt') {
+          throw unsupported('ANY_ESCAPE', 'union value as opt cannot hold every member (d29-reg B caliber, 6-7)');
+        } else if (v.ty.k === 'opt' && target.k === 'union') {
+          return c.coerce(v, target);
+        } else if (scalarT(v.ty.k) && target.k === 'union') {
+          const base = v.ty.k === 'lit' && v.ty.base ? v.ty.base : v.ty;
+          if (unionOptIndex(target, base) < 0) throw unsupported('ANY_ESCAPE', v.ty.k + ' value as union has no matching member (d29-reg B caliber, 6-7)');
+          return c.coerce(v, target);
+        } else if (v.ty.k === 'opt' && target.k === 'opt') {
+          if (!arrElemContained(v.ty, target)) throw unsupported('ANY_ESCAPE', 'opt element type cannot be held by target opt (d29-reg B caliber, 6-7)');
+          return c.coerce(v, target, { asStrDispatch: true });
+        } else if (scalarT(v.ty.k) && target.k === 'opt') {
+          if (scalarKind(v.ty) !== scalarKind(target.inner)) throw unsupported('ANY_ESCAPE', v.ty.k + ' value as opt of ' + target.inner.k + ' (d29-reg B caliber, 6-7)');
+          return c.coerce(v, target);
+        } else if (scalarT(v.ty.k) && scalarT(target.k) && scalarKind(v.ty) !== scalarKind(target)) {
+          throw unsupported('ANY_ESCAPE', 'scalar ' + v.ty.k + ' as ' + target.k + ' cross-kind relabel (d29-reg B caliber, 6-7)');
+        }
+      }
       return { reg: v.reg, ty: target, present: v.present, borrow: v.borrow };
     }
     case 'TSSatisfiesExpression': {
       const v = genExpr(c, e.expression);
       const target = resolveTypeNode(e.typeAnnotation, c.fc, new Set());
-      return { reg: v.reg, ty: target.k === 'any' ? v.ty : target, present: v.present, borrow: v.borrow };
+      // (d29-reg, JEV identity_own_type 0.92/0.94, then hybrid
+      // satisfies_form2 0.53/0.49 with probe evidence) satisfies is the
+      // identity: the expression keeps its own (narrower) type; the old
+      // relabel mistyped e.g. a str pointer as a union box. Two widenings
+      // still need a real conversion, not a relabel: a union/opt target
+      // must box the value, and an obj target with wider field types
+      // must rebuild (a later field write through the widened type
+      // otherwise stores into the narrow layout, build TRAP). A lit own
+      // type widens to its base (console.log/binop reject lit).
+      const own = v.ty.k === 'lit' && v.ty.base ? { ...v, ty: v.ty.base } : v;
+      if (typeKey(own.ty) === typeKey(target)) return own;
+      // (satisfies_form3 JEV split identity_only/identity_obj_coerce
+      // ~50/50, hybrid_all 0.02: union/opt target keeps identity so the
+      // narrow own type still prints/computes; obj field widening
+      // rebuilds so a later widened write loud-rejects on read instead
+      // of build-TRAPping in the narrow layout.)
+      if (own.ty.k === 'obj' && target.k === 'obj' && target.fields.some(tf => {
+        const si = tf.symId != null ? own.ty.fields.findIndex(f => f.symId === tf.symId) : findField(own.ty.fields, tf.name);
+        return si < 0 || typeKey(own.ty.fields[si].ty) !== typeKey(tf.ty);
+      })) return c.coerce(own, target, { asStrDispatch: true });
+      return own;
     }
     case 'TSNonNullExpression': {
       const v = genExpr(c, e.expression);
