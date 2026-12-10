@@ -30,14 +30,24 @@ truthy/toStr/printValue/typeofValue/boxAny/??/?.（含 x?.method()
 spread/instanceof。●已实现有测试 ○已实现无测试 ■明确REJECT □未知。
 | 槽＼消费者 | print | toStr | 严格等 | 等null | typeof | truthy | ?? | ?. | as | coerce | 存储 | spread | instanceof |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| num/enum | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ■ | ■ |
-| bool | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ■ | ■ |
-| str | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ■ | ■ |
+| num/enum | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ■ | △TRAP |
+| bool | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ■ | △TRAP |
+| str | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ■ | △TRAP |
 | ptr | ■ | ■ | ● | ● | ● | ● | ● | ● | ○ | ● | ● | ■ | ■ |
 | date | ○登记 | ■ | ○登记 | ○登记 | ○登记 | ○登记 | ○登记 | ○登记 | ○TRAP | ○登记 | ○TRAP | □ | □ |
 | opt | ● | ● | ● | ● | ● | ● | ● | ■ | ● | ● | ● | ■ | ■ |
 | any | ● | ● | ■ | ● | ● | ● | ● | ■ | ● | ● | ● | ■ | ■ |
 | union | ○ | ○ | ○ | ○ | ○ | ○ | ■ | ■ | ● | ● | ● | ■ | ■ |
+Kit 抽核降级（群 46495，/media/vdb/kit/repr-check/RESULT.md）：
+基线 d81b9c01 上 num/bool/str × 严格等/等null/typeof/print 的
+null 路径实测 SILENT（null 身份丢失：num→0.0、bool→0、str→'null'），
+原矩阵 ● 为乐观标记，已按实测降级记录；本段第二哨兵 fix 后
+core 探针 OK，● 为 fix 后状态。str-?. 基线 SILENT、fix 后 OK。
+any 严格等 ○ 改 ■（UNSUPPORTED_ANY_ESCAPE，未实现）。
+标量 instanceof ■ 改 △TRAP：翻译器放行生成坏 SA（inttoptr
+double），非设计 REJECT，codegen 缺陷已立项（Kit 下一段 minim）。
+union spread 实测 ■、union instanceof ■（rhs 非声明类探针，
+lhs 槽未测）；any-as ●（§3 旧 ○ 为笔误，已改）。
 注：spread/instanceof 经 as any 探针为 any 策略 ■；native 形状
 ptr/str spread ■SPREAD_TYPE、instanceof Array ■INSTANCEOF、
 opt ?. ■METHOD_OF、union ??（any 进 union）■ANY_ESCAPE——均为
