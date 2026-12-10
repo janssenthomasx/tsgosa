@@ -1,0 +1,6 @@
+FB
+undefined
+FB
+object
+42
+number

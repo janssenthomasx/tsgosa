@@ -1,0 +1,6 @@
+undefined
+undefined
+object
+null
+object
+[ 1, 2 ]
