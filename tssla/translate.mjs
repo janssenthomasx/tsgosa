@@ -10172,51 +10172,140 @@ export class Ctx {
     // which boxes it correctly (U02 / ternary with an any member).
     if (val.ty.k === 'any' && t.k === 'union' && !t.opts.some(o => o.k === 'any')) throw unsupported('ANY_ESCAPE', 'any value into union type without an any member (6-7)');
     if (val.ty.k === 'any' && t.k !== 'any' && t.k !== 'union' && t.k !== 'opt') {
+      // (any-direct-opt, JEV full_scalar_dispatch 0.98/0.98) Any unbox
+      // dispatch: reg==0 (out-of-bounds any element sentinel) or tag 4
+      // (undefined) yields the target undef sentinel (NaN num, -1 bool,
+      // 0 ptr; triggers parameter defaults), tag 3 (null) the JS
+      // conversion (0.0 num, false bool, "null" str, zero obj/arr).
+      // Before, the payload load segfaulted on the 0 sentinel (defaulted
+      // and required params alike) and read payload 0 for undefined boxes.
+      const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+      const Le = this.newLabel('ASE');
+      const storeVal = (z) => {
+        this.ins('store ' + slot + '+0, ' + z + ' as ' + saTy(t)); this.ins('!' + z);
+        this.fn.jmp(Le);
+      };
+      const zeroObjArr = () => {
+        const zv = this.fresh('r');
+        if (t.k === 'obj') { const sz = Math.max(8, fieldsSize(t.fields)); this.ins(zv + ' = alloc ' + sz); this.ins('call @__ts_memzero(' + zv + ', ' + sz + ')'); }
+        else { this.ins(zv + ' = alloc 16'); this.ins('store ' + zv + '+0, 0 as u64'); this.ins('store ' + zv + '+8, 0 as u64'); }
+        return zv;
+      };
+      const storeAbsent = (isNullKind) => {
+        let z;
+        if (t.k === 'obj' || t.k === 'arr') z = zeroObjArr();
+        else if (isNullKind && (t.k === 'num' || t.k === 'enum')) { z = this.fresh('r'); this.ins(z + ' = 0.0'); }
+        else if (isNullKind && t.k === 'bool') z = this.constI64(0);
+        else if (isNullKind && t.k === 'str') z = this.litStr('null').reg;
+        else z = this.undefSentinel(t);
+        storeVal(z);
+      };
+      const isZero = this.fresh('r'); this.ins(isZero + ' = eq ' + val.reg + ', 0');
+      const Lz = this.newLabel('ASZ'), Lnz = this.newLabel('ASNZ');
+      this.fn.br(isZero, Lz, Lnz);
+      this.fn.block(Lz);
+      this.ins('!' + val.reg);
+      storeAbsent(false);
+      this.fn.block(Lnz);
+      const tag = this.fresh('r'); this.ins(tag + ' = load ' + val.reg + '+0 as i64');
+      const isUndef = this.fresh('r'); this.ins(isUndef + ' = eq ' + tag + ', 4');
+      const Lu = this.newLabel('ASU'), Lnn = this.newLabel('ASN2');
+      this.fn.br(isUndef, Lu, Lnn);
+      this.fn.block(Lu);
+      this.ins('!' + tag); this.ins('!' + val.reg);
+      storeAbsent(false);
+      this.fn.block(Lnn);
+      const isNull = this.fresh('r'); this.ins(isNull + ' = eq ' + tag + ', 3');
+      const Ln = this.newLabel('ASN'), Lp = this.newLabel('ASP');
+      this.fn.br(isNull, Ln, Lp);
+      this.fn.block(Ln);
+      this.ins('!' + tag); this.ins('!' + val.reg);
+      storeAbsent(true);
+      this.fn.block(Lp);
       // (prim_anyesc_fix_a, JEV include_coerce_bool) any -> bool must judge
-      // truthiness on the box tag (truthyTagged), not load the payload raw:
-      // a str box's payload is a Slice pointer (nonzero even for "") and a
-      // NaN payload has nonzero f64 bits, so both would read true.
+      // truthiness on the box tag (truthyTagged), not load the payload raw.
       if (t.k === 'bool') {
+        this.ins('!' + tag);
         const t1 = truthyTagged(this, val);
         const out = this.fresh('r');
         this.ins(out + ' = zext ' + t1 + ' as i64');
         this.ins('!' + t1);
-        return { reg: out, ty: BOOL };
-      }
-      // (hashmap E13) opt targets are excluded: an opt target must go
-      // through the opt branch below (which coerces the inner value and
-      // wraps it). Without this, unknown -> opt<unknown> loaded the
-      // payload (+8) as saTy(opt)='ptr' and returned it as the opt's
-      // value -- for a number payload that is the f64 bit pattern as a
-      // pointer, and the caller's unbox dereferences it (m_hm3 SIGSEGV).
-      // unbox: payload at +8 (only valid via explicit `as` gate or internal flow)
-      if (t.k === 'obj' || t.k === 'arr') {
+        storeVal(out);
+      } else if (t.k === 'obj' || t.k === 'arr') {
         // tag guard: a miscast value yields a zero/empty value instead of a wild pointer (016)
-        const tag = this.fresh('r'); this.ins(tag + ' = load ' + val.reg + '+0 as i64');
         const want = t.k === 'obj' ? 6 : 5;
         const ok = this.fresh('r'); this.ins(ok + ' = eq ' + tag + ', ' + want); this.ins('!' + tag);
-        const resSlot = this.fresh('s'); this.ins(resSlot + ' = stack_alloc 8');
-        const Lok = this.newLabel('AOK'), Lbad = this.newLabel('ABAD'), Lend = this.newLabel('AEND');
+        const Lok = this.newLabel('AOK'), Lbad = this.newLabel('ABAD');
         this.fn.br(ok, Lok, Lbad);
         this.fn.block(Lok);
         const pv = this.fresh('r'); this.ins(pv + ' = load ' + val.reg + '+8 as ptr');
-        this.ins('store ' + resSlot + '+0, ' + pv + ' as ptr'); this.ins('!' + pv);
-        this.fn.jmp(Lend);
-        this.fn.block(Lbad);
-        let zv;
-        if (t.k === 'obj') { zv = this.fresh('r'); const sz = Math.max(8, fieldsSize(t.fields)); this.ins(zv + ' = alloc ' + sz); this.ins('call @__ts_memzero(' + zv + ', ' + sz + ')'); }
-        else { zv = this.fresh('r'); this.ins(zv + ' = alloc 16'); this.ins('store ' + zv + '+0, 0 as u64'); this.ins('store ' + zv + '+8, 0 as u64'); }
-        this.ins('store ' + resSlot + '+0, ' + zv + ' as ptr'); this.ins('!' + zv);
-        this.fn.jmp(Lend);
-        this.fn.block(Lend);
         this.ins('!' + val.reg);
-        const out = this.fresh('r'); this.ins(out + ' = load ' + resSlot + '+0 as ptr');
-        return { reg: out, ty: t };
+        storeVal(pv);
+        this.fn.block(Lbad);
+        this.ins('!' + val.reg);
+        storeVal(zeroObjArr());
+      } else {
+        this.ins('!' + tag);
+        const v = this.fresh('r');
+        this.ins(v + ' = load ' + val.reg + '+8 as ' + saTy(t));
+        this.ins('!' + val.reg);
+        storeVal(v);
       }
-      const v = this.fresh('r');
-      this.ins(v + ' = load ' + val.reg + '+8 as ' + saTy(t));
+      this.fn.block(Le);
+      const out = this.fresh('r'); this.ins(out + ' = load ' + slot + '+0 as ' + saTy(t));
+      return { reg: out, ty: t };
+    }
+    if (val.ty.k === 'any' && t.k === 'opt') {
+      // (any-direct-opt, JEV mirror_dispatch_nullcheck 0.77/0.76) A direct
+      // any value into an opt target fell into the opt branch below, which
+      // unboxed the inner payload and fabricated present=1: an out-of-bounds
+      // any element is the 0-pointer sentinel, so the payload load segfaulted
+      // (f(10, xs[5])); an any holding undefined/null is a real box with
+      // payload 0 and read back as present 0.0. Mirror the opt(any) tag
+      // dispatch, with a reg==0 sentinel check first: 0 or tag 4 (undefined)
+      // is absent present=0, tag 3 (null) absent present=2, anything else
+      // unboxes to the inner type present.
+      const innerT = t.inner;
+      const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+      const pslot = this.fresh('s'); this.ins(pslot + ' = stack_alloc 8');
+      const Le = this.newLabel('ADOE');
+      const storeAbsent = (presentWord) => {
+        const z = this.undefSentinel(innerT);
+        this.ins('store ' + slot + '+0, ' + z + ' as ' + saTy(innerT)); this.ins('!' + z);
+        this.ins('store ' + pslot + '+0, ' + presentWord + ' as i64');
+        this.fn.jmp(Le);
+      };
+      const isZero = this.fresh('r'); this.ins(isZero + ' = eq ' + val.reg + ', 0');
+      const Lz = this.newLabel('ADOZ'), Lnz = this.newLabel('ADONZ');
+      this.fn.br(isZero, Lz, Lnz);
+      this.fn.block(Lz);
       this.ins('!' + val.reg);
-      return { reg: v, ty: t };
+      storeAbsent(0);
+      this.fn.block(Lnz);
+      const tag = this.fresh('r'); this.ins(tag + ' = load ' + val.reg + '+0 as i64');
+      const isUndef = this.fresh('r'); this.ins(isUndef + ' = eq ' + tag + ', 4');
+      const Lu = this.newLabel('ADOU'), Lnn = this.newLabel('ADON2');
+      this.fn.br(isUndef, Lu, Lnn);
+      this.fn.block(Lu);
+      this.ins('!' + tag); this.ins('!' + val.reg);
+      storeAbsent(0);
+      this.fn.block(Lnn);
+      const isNull = this.fresh('r'); this.ins(isNull + ' = eq ' + tag + ', 3'); this.ins('!' + tag);
+      const Ln = this.newLabel('ADON'), Lp = this.newLabel('ADOP');
+      this.fn.br(isNull, Ln, Lp);
+      this.fn.block(Ln);
+      this.ins('!' + val.reg);
+      storeAbsent(2);
+      this.fn.block(Lp);
+      const inner = this.coerce({ reg: val.reg, ty: ANY }, innerT);
+      this.ins('store ' + slot + '+0, ' + inner.reg + ' as ' + saTy(innerT)); this.ins('!' + inner.reg);
+      this.ins('store ' + pslot + '+0, ' + (inner.present || '1') + ' as i64');
+      if (inner.present) this.ins('!' + inner.present);
+      this.fn.jmp(Le);
+      this.fn.block(Le);
+      const out = this.fresh('r'); this.ins(out + ' = load ' + slot + '+0 as ' + saTy(innerT));
+      const pr = this.fresh('r'); this.ins(pr + ' = load ' + pslot + '+0 as i64');
+      return { reg: out, ty: t, present: pr };
     }
     if (t.k === 'opt') {
       if (val.ty.k === 'null' || val.ty.k === 'undef') {
@@ -13602,6 +13691,38 @@ export function arrIndexRead(c, base, bt, idx) {
   const ii = c.fresh('r');
   c.ins(ii + ' = fptosi ' + idx.reg + ' as i64');
   c.ins('!' + idx.reg);
+  if (bt.k === 'arr' && bt.elem.k === 'any') {
+    // (any-direct-opt, JEV any_elem_only 0.97/0.95) Direct any[] index had
+    // no bounds check: xs[5] loaded a garbage pointer past the array and
+    // the any tag load segfaulted. Out of bounds yields the 0-pointer
+    // sentinel, which the any->opt dispatch and undefined checks already
+    // treat as absent (extractElem bounds-checks the same way).
+    const len = c.fresh('r'); c.ins(len + ' = load ' + base.reg + '+0 as u64');
+    const inb = c.fresh('r'); c.ins(inb + ' = ult ' + ii + ', ' + len);
+    c.ins('!' + len);
+    const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
+    const Lr = c.newLabel('AIR'), Lx = c.newLabel('AIX'), Lm = c.newLabel('AIM');
+    c.fn.br(inb, Lr, Lx);
+    c.fn.block(Lr);
+    const eo = c.fresh('r'); c.ins(eo + ' = mul ' + ii + ', 8');
+    c.ins('!' + ii);
+    const o2 = c.fresh('r'); c.ins(o2 + ' = add ' + eo + ', 16');
+    c.ins('!' + eo);
+    const pp = c.fresh('r'); c.ins(pp + ' = ptr_add ' + base.reg + ', ' + o2);
+    c.ins('!' + o2);
+    const v = c.fresh('r'); c.ins(v + ' = load ' + pp + '+0 as ptr');
+    c.ins('!' + pp);
+    c.ins('store ' + slot + '+0, ' + v + ' as ptr'); c.ins('!' + v);
+    c.fn.jmp(Lm);
+    c.fn.block(Lx);
+    c.ins('!' + ii);
+    const z = c.constI64(0);
+    c.ins('store ' + slot + '+0, ' + z + ' as ptr'); c.ins('!' + z);
+    c.fn.jmp(Lm);
+    c.fn.block(Lm);
+    const out = c.fresh('r'); c.ins(out + ' = load ' + slot + '+0 as ptr');
+    return { reg: out, ty: ANY };
+  }
   const eo = c.fresh('r');
   if (bt.k === 'tup') {
     c.ins(eo + ' = mul ' + ii + ', 8');
