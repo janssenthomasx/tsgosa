@@ -10048,9 +10048,9 @@ export class Ctx {
     if (t.k === 'tp' || val.ty.k === 'tp') return { reg: val.reg, ty: t, present: val.present };
     if ((val.ty.k === 'undef' || val.ty.k === 'null') && t.k !== 'opt' && t.k !== 'any' && t.k !== 'union') {
       if (val.ty.k === t.k) return val; // already the target type; a fresh sentinel here would leak val.reg (gap #2)
-      // (repr-matrix) undefined/null flowing into a slot materializes
-      // the table sentinel for its kind (num NaN payload 1/2, bool
-      // -1/-2, str/ptr 0/1, date epoch0 registered).
+      // (repr-matrix, d31) undefined/null flowing into a slot materializes
+      // the table sentinel for its kind (num/date NaN payload 1/2, bool
+      // -1/-2, str/ptr 0/1).
       return { reg: this.absentSentinel(t, val.ty.k === 'null' ? 'null' : 'undefined'), ty: t };
     }
     if (typeKey(val.ty) === typeKey(t)) return val;
@@ -11621,8 +11621,8 @@ export class Ctx {
   }
   // (repr-matrix, JEV table_driven 1.0/1.0) Materialize the absent
   // sentinel for a slot kind from the repr.mjs table descriptor:
-  // num/enum NaN payload 1/2, bool -1/-2, str/ptr 0/1, date epoch0
-  // (registered), anything else the 0 sentinel.
+  // num/enum/date NaN payload 1/2, bool -1/-2, str/ptr 0/1,
+  // anything else the 0 sentinel.
   absentSentinel(ty, absentKind) {
     const d = materializeAbsent(ty.k, absentKind);
     if (d.emit === 'nan-bits') {
@@ -13025,10 +13025,10 @@ export function strictEq(c, l, r, negate) {
     // (ptr-slot) x === null tests the 1 sentinel of a ptr slot.
     if (!undefSide && nullSide) {
       const o2 = nullSide === l ? r : l;
-      // (repr-matrix) ===null tests the null sentinel of ptr/str
-      // (1), bool (-2) and num/enum (NaN payload 2) slots alike.
+      // (repr-matrix, d31) ===null tests the null sentinel of ptr/str
+      // (1), bool (-2) and num/enum/date (NaN payload 2) slots alike.
       if ((isPtrKind(o2.ty.k) || o2.ty.k === 'str' || o2.ty.k === 'bool' ||
-           o2.ty.k === 'num' || o2.ty.k === 'enum') && o2.reg) {
+           o2.ty.k === 'num' || o2.ty.k === 'enum' || o2.ty.k === 'date') && o2.reg) {
         const cond = absentCond(c, o2, 'null');
         if (l.reg) c.ins('!' + l.reg);
         if (r.reg) c.ins('!' + r.reg);
@@ -13037,7 +13037,7 @@ export function strictEq(c, l, r, negate) {
         return finish(out);
       }
     }
-    if (undefSide && other.ty.k !== 'null' && other.ty.k !== 'undef' && other.ty.k !== 'date' && other.reg) {
+    if (undefSide && other.ty.k !== 'null' && other.ty.k !== 'undef' && other.reg) {
       const cond = isUndefCond(c, other);
       if (l.reg) c.ins('!' + l.reg);
       if (r.reg) c.ins('!' + r.reg);
@@ -13453,7 +13453,7 @@ function isNullishVal(c, v) {
   // (typed-slot-eq) an absent typed slot is undefined, hence nullish:
   // x == null / x == undefined test the sentinel. Canonical NaN/false
   // are not nullish and do not match the sentinel.
-  if (v.reg && v.ty.k !== 'date' && v.ty.k !== 'union' && v.ty.k !== 'any') {
+  if (v.reg && v.ty.k !== 'union' && v.ty.k !== 'any') {
     // (repr-matrix) both absent kinds are nullish in every slot:
     // undefined sentinel or null sentinel (table-driven test).
     const a = absentCond(c, v, 'undefined');
@@ -13988,7 +13988,7 @@ export function typeofValue(c, v) {
       return { reg: out, ty: STR };
     }
     default: {
-      if (v.reg && v.ty.k !== 'date') {
+      if (v.reg) {
         const cond = isUndefCond(c, v);
         c.ins('!' + v.reg);
         const resSlot = c.fresh('s'); c.ins(resSlot + ' = stack_alloc 8');
@@ -14562,10 +14562,10 @@ export function arrIndexRead(c, base, bt, idx) {
       // (typed-oob-write, JEV sentinel_present 0.97/0.97) Holes left by
       // a grow write are in-bounds but hold the undef sentinel; present
       // is sentinel comparison, not constant 1 (explicit canonical NaN /
-      // false stay present; date f64 epoch 0 is a real value, present=1
-      // and date holes stay registered).
+      // false stay present; date holes hold the UNDEF NaN sentinel like
+      // num (d31), so present is the same bits test).
       const effK = elem.k === 'lit' && elem.base ? elem.base.k : elem.k;
-      if (effK === 'num' || effK === 'enum') {
+      if (effK === 'num' || effK === 'enum' || effK === 'date') {
         const bits = c.fresh('r');
         c.ins(bits + ' = bitcast ' + v + ' as u64');
         const pr = c.fresh('r');
@@ -14576,7 +14576,7 @@ export function arrIndexRead(c, base, bt, idx) {
         const pr = c.fresh('r');
         c.ins(pr + ' = ne ' + v + ', -1');
         c.ins('store ' + pslot + '+0, ' + pr + ' as i64'); c.ins('!' + pr);
-      } else if (effK === 'date' || effK === 'void') {
+      } else if (effK === 'void') {
         c.ins('store ' + pslot + '+0, 1 as i64');
       } else {
         const pr = c.fresh('r');
@@ -15216,11 +15216,11 @@ export function memberReadOf(c, e, base) {
 }
 export function optChainRead(c, e, base) {
   if (base.ty.k === 'str' || isPtrKind(base.ty.k) || base.ty.k === 'num' ||
-      base.ty.k === 'enum' || base.ty.k === 'bool') {
+      base.ty.k === 'enum' || base.ty.k === 'bool' || base.ty.k === 'date') {
     // (string-slot) absent string slot (0 sentinel) is undefined:
     // ?. short-circuits instead of dereferencing the sentinel.
     // (ptr-slot) both ptr sentinels (0 undefined / 1 null) short-circuit.
-    // (repr-matrix) num/bool/str null sentinel likewise short-circuits.
+    // (repr-matrix, d31) num/bool/str/date null sentinel likewise short-circuits.
     const mt0 = typeOfMember(c, e);
     const outTy0 = mt0.k === 'opt' ? mt0 : optT(mt0);
     const slot0 = c.fresh('s'); c.ins(slot0 + ' = stack_alloc 8');
@@ -15927,6 +15927,27 @@ export function printValue(c, v, err) {
     case 'null': if (v.reg) c.ins('!' + v.reg); c.ins('call ' + P + 'const(&TSC_NULL_S, 4)'); return;
     case 'undef': if (v.reg) c.ins('!' + v.reg); c.ins('call ' + P + 'const(&TSC_UNDEF_S, 9)'); return;
     case 'date': {
+      // (d31) sentinel NaN bits print as undefined/null, like num;
+      // any other NaN is an invalid date, otherwise the ISO string.
+      const bits = c.fresh('r'); c.ins(bits + ' = bitcast ' + v.reg + ' as u64');
+      const isSent = c.fresh('r'); c.ins(isSent + ' = eq ' + bits + ', ' + UNDEF_NUM_BITS);
+      const isNullSent = c.fresh('r'); c.ins(isNullSent + ' = eq ' + bits + ', ' + NULL_NUM_BITS);
+      c.ins('!' + bits);
+      const Lt = c.newLabel('PVDT'), Lf = c.newLabel('PVDF'), Le = c.newLabel('PVDE');
+      c.fn.br(isSent, Lt, Lf);
+      c.fn.block(Lt);
+      c.ins('!' + isNullSent);
+      c.ins('!' + v.reg);
+      c.ins('call ' + P + 'const(&TSC_UNDEF_S, 9)');
+      c.fn.jmp(Le);
+      c.fn.block(Lf);
+      const Ln = c.newLabel('PVDN'), Lp = c.newLabel('PVDP');
+      c.fn.br(isNullSent, Ln, Lp);
+      c.fn.block(Ln);
+      c.ins('!' + v.reg);
+      c.ins('call ' + P + 'const(&TSC_NULL_S, 4)');
+      c.fn.jmp(Le);
+      c.fn.block(Lp);
       const isn = c.fresh('r'); c.ins(isn + ' = call @__ts_is_nan(' + v.reg + ')');
       const isnz = c.fresh('r'); c.ins(isnz + ' = ne ' + isn + ', 0'); c.ins('!' + isn);
       const Lok = c.newLabel('PVDOK'), Lbad = c.newLabel('PVDBAD'), Lend = c.newLabel('PVDEND');
@@ -15943,6 +15964,8 @@ export function printValue(c, v, err) {
       c.fn.jmp(Lend);
       c.fn.block(Lend);
       c.ins('!' + v.reg);
+      c.fn.jmp(Le);
+      c.fn.block(Le);
       return;
     }
     case 'opt': {
@@ -16595,14 +16618,14 @@ export function genMemberCall(c, e) {
   const callee = e.callee;
   const mn = memberName(callee);
   const obj = callee.object;
-  // (repr-matrix) x?.method() on a scalar/str/ptr slot: absent
+  // (repr-matrix, d31) x?.method() on a scalar/str/ptr/date slot: absent
   // sentinel (either kind) short-circuits to undefined instead of
   // dispatching the method on the sentinel. Identifier receiver only
   // (present path re-dispatches the plain call); other receivers keep
   // the previous behaviour (registered).
   if (callee.optional && obj.type === 'Identifier') {
     const base0 = genExpr(c, obj);
-    if (['num', 'enum', 'bool', 'str'].includes(base0.ty.k) || isPtrKind(base0.ty.k)) {
+    if (['num', 'enum', 'bool', 'str', 'date'].includes(base0.ty.k) || isPtrKind(base0.ty.k)) {
       const mt0 = typeOfExpr(c, e);
       const outTy0 = mt0.k === 'opt' ? mt0 : optT(mt0);
       const slot0 = c.fresh('s'); c.ins(slot0 + ' = stack_alloc 8');
@@ -22258,20 +22281,19 @@ export function isPtrKind(k) {
 // (repr-matrix, JEV table_driven 1.0/1.0) absentCond: i1 register, 1
 // iff val holds the absent sentinel of the given kind ('undefined' or
 // 'null') for its slot, per the repr.mjs table. Does not consume
-// val.reg/val.present. Date (epoch0 registered) and union/any (tag
-// dispatch elsewhere) answer constant 0.
+// val.reg/val.present. Union/any (tag dispatch elsewhere) answer constant 0.
 export function absentCond(c, val, absentKind) {
   const t = val.ty;
   const undef = absentKind === 'undefined';
   if (t.k === 'opt') { const r = c.fresh('r'); c.ins(r + ' = eq ' + (val.present || '1') + ', ' + (undef ? 0 : 2)); return r; }
-  if (t.k === 'num' || t.k === 'enum' || (t.k === 'lit' && t.base.k === 'num')) {
+  if (t.k === 'num' || t.k === 'enum' || t.k === 'date' || (t.k === 'lit' && t.base.k === 'num')) {
     const b = c.fresh('r'); c.ins(b + ' = bitcast ' + val.reg + ' as i64');
     const r = c.fresh('r'); c.ins(r + ' = eq ' + b + ', ' + (undef ? UNDEF_NUM_BITS : NULL_NUM_BITS)); c.ins('!' + b); return r;
   }
   if (t.k === 'bool') { const r = c.fresh('r'); c.ins(r + ' = eq ' + val.reg + ', ' + (undef ? REPR.bool.absent : REPR.bool.null)); return r; }
   if (t.k === 'null') { const r = c.fresh('r'); c.ins(r + ' = ' + (undef ? 0 : 1)); return r; }
   if (t.k === 'undef') { const r = c.fresh('r'); c.ins(r + ' = ' + (undef ? 1 : 0)); return r; }
-  if (t.k === 'date' || t.k === 'union' || t.k === 'any') { const r = c.fresh('r'); c.ins(r + ' = 0'); return r; }
+  if (t.k === 'union' || t.k === 'any') { const r = c.fresh('r'); c.ins(r + ' = 0'); return r; }
   const r = c.fresh('r'); c.ins(r + ' = eq ' + val.reg + ', ' + (undef ? REPR.ptr.absent : REPR.ptr.null)); return r;
 }
 export function isUndefCond(c, val) {

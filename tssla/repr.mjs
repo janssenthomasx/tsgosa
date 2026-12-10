@@ -2,15 +2,15 @@
 // Machine-readable form of MATRIX-GAPS.md section 1. Consumers converge
 // on isAbsent/materializeAbsent instead of open-coding sentinel tests
 // per slot kind (repr-matrix segment, JEV table_driven 1.0/1.0,
-// scalar second_sentinel 0.83/0.85, date register_only 0.50/0.56).
+// scalar second_sentinel 0.83/0.85, date d31 NaN sentinel).
 //
 // Encoding summary:
 //   num/enum : f64, absent = quiet NaN payload 1, null = payload 2
 //   bool     : i64, absent = -1, null = -2 (0 false, 1 true)
 //   str      : ptr, absent = 0, null = 1 (like ptr kinds)
 //   ptr kinds: ptr, absent = 0, null = 1
-//   date     : f64 ms, absent/null both epoch 0 (registered, JEV
-//              register_only; consumers cannot distinguish)
+//   date     : f64 ms, absent = quiet NaN payload 1, null = payload 2
+//              (like num, d31)
 //   opt      : 16B [payload, present i64 @+8], present 1/0/2 =
 //              value / undefined-absent / null-absent
 //   any      : ptr to [tag i64 @+0, payload], tag 3 = null, 4 = undefined,
@@ -30,7 +30,7 @@ export const REPR = {
   bool: { width: 8, absent: -1, null: -2, present: null },
   str:  { width: 8, absent: 0, null: 1, present: null },
   ptr:  { width: 8, absent: 0, null: 1, present: null },
-  date: { width: 8, absent: 'epoch0-registered', null: 'epoch0-registered', present: null },
+  date: { width: 8, absent: 'undef-nan', absentBits: UNDEF_NUM_BITS, null: 'null-nan', nullBits: NULL_NUM_BITS, present: null },
   opt:  { width: 16, absent: 'present=0', null: 'present=2', present: { offset: 8, width: 8, tristate: [1, 0, 2] } },
   any:  { width: 8, absent: 'tag4|reg0', null: 'tag3', present: { offset: 0, width: 8, field: 'tag' } },
   union:{ width: 8, absent: 'payload-sentinel', null: 'payload-sentinel', present: { offset: 0, width: 8, field: 'member-tag' } },
@@ -45,12 +45,12 @@ export function slotClass(kind) {
 // probe is the already-loaded discriminator for the slot:
 //   num/enum: f64 value; bool/str/ptr: i64 register value;
 //   opt: present word; any: tag (or 0 for legacy reg-0 sentinel,
-//   pass tag=null with regZero=true); union/date: not decidable
+//   pass tag=null with regZero=true); union: not decidable
 //   from the discriminator alone -> returns undefined (unknown cell).
 export function isAbsent(kind, probe, opts = {}) {
   const cls = slotClass(kind);
   switch (cls) {
-    case 'num': case 'enum': {
+    case 'num': case 'enum': case 'date': {
       if (!Number.isNaN(probe)) return null;
       const bits = new DataView(new ArrayBuffer(8));
       bits.setFloat64(0, probe);
@@ -77,7 +77,7 @@ export function isAbsent(kind, probe, opts = {}) {
       if (probe === 3) return 'null';
       return null;
     default:
-      return undefined; // union/date: unknown or registered epoch0
+      return undefined; // union: unknown
   }
 }
 
@@ -95,7 +95,7 @@ export function materializeAbsent(kind, absentKind) {
     case 'str': case 'ptr':
       return { emit: 'const-i64', value: undef ? REPR[cls].absent : REPR[cls].null };
     case 'date':
-      return { emit: 'const-f64', value: 0.0 }; // registered epoch0
+      return { emit: 'nan-bits', bits: undef ? UNDEF_NUM_BITS : NULL_NUM_BITS };
     case 'opt':
       return { emit: 'present-store', present: undef ? 0 : 2, payload: 'inner-sentinel' };
     case 'any':
