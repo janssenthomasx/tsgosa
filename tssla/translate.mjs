@@ -11370,6 +11370,33 @@ export class Ctx {
         if (val.reg) this.ins('!' + val.reg);
         return c;
       }
+      case 'bool':
+        // (any-absent-residual) bool undef sentinel is -1; the default
+        // ptr==0 check fired defaults on explicit false and never on
+        // absent.
+        this.ins(c + ' = eq ' + val.reg + ', -1'); this.ins('!' + val.reg); return c;
+      case 'any': {
+        // (any-absent-residual) an explicit undefined any argument is a
+        // tag-4 box (non-null ptr), so ptr==0 alone never fired the
+        // default; reg==0 is the legacy absent sentinel.
+        const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+        const isZero = this.fresh('r'); this.ins(isZero + ' = eq ' + val.reg + ', 0');
+        const Lz = this.newLabel('IUZ'), Lnz = this.newLabel('IUNZ'), Le = this.newLabel('IUE');
+        this.fn.br(isZero, Lz, Lnz);
+        this.fn.block(Lz);
+        this.ins('!' + val.reg);
+        this.ins('store ' + slot + '+0, 1 as i64');
+        this.fn.jmp(Le);
+        this.fn.block(Lnz);
+        const tag = this.fresh('r'); this.ins(tag + ' = load ' + val.reg + '+0 as i64');
+        this.ins('!' + val.reg);
+        const isU = this.fresh('r'); this.ins(isU + ' = eq ' + tag + ', 4'); this.ins('!' + tag);
+        this.ins('store ' + slot + '+0, ' + isU + ' as i64'); this.ins('!' + isU);
+        this.fn.jmp(Le);
+        this.fn.block(Le);
+        this.ins(c + ' = load ' + slot + '+0 as i64');
+        return c;
+      }
       default:
         this.ins(c + ' = eq ' + val.reg + ', 0'); this.ins('!' + val.reg); return c;
     }
@@ -11390,16 +11417,56 @@ export class Ctx {
     switch (val.ty.k) {
       case 'str': return val;
       case 'num': case 'enum': {
+        // (any-absent-residual) the undef sentinel NaN bit pattern in a
+        // typed slot stringifies as JS undefined, not NaN (canonical
+        // NaN bits stay NaN).
+        const bits = this.fresh('r');
+        this.ins(bits + ' = bitcast ' + val.reg + ' as u64');
+        const isSent = this.fresh('r');
+        this.ins(isSent + ' = eq ' + bits + ', ' + UNDEF_NUM_BITS);
+        this.ins('!' + bits);
+        const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+        const Lt = this.newLabel('TSNT'), Lf = this.newLabel('TSNF'), Le = this.newLabel('TSNE');
+        this.fn.br(isSent, Lt, Lf);
+        this.fn.block(Lt);
+        this.ins('!' + val.reg);
+        const u = this.litStr('undefined');
+        this.ins('store ' + slot + '+0, ' + u.reg + ' as ptr'); this.ins('!' + u.reg);
+        this.fn.jmp(Le);
+        this.fn.block(Lf);
         const r = this.fresh('r');
         this.ins(r + ' = call @__ts_num_str(' + val.reg + ')');
         this.ins('!' + val.reg);
-        return { reg: r, ty: STR };
+        this.ins('store ' + slot + '+0, ' + r + ' as ptr'); this.ins('!' + r);
+        this.fn.jmp(Le);
+        this.fn.block(Le);
+        const out = this.fresh('r');
+        this.ins(out + ' = load ' + slot + '+0 as ptr');
+        return { reg: out, ty: STR };
       }
       case 'bool': {
+        // (any-absent-residual) bool sentinel -1 stringifies as
+        // undefined, not true.
+        const isSent = this.fresh('r');
+        this.ins(isSent + ' = eq ' + val.reg + ', -1');
+        const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+        const Lt = this.newLabel('TSBT'), Lf = this.newLabel('TSBF'), Le = this.newLabel('TSBE');
+        this.fn.br(isSent, Lt, Lf);
+        this.fn.block(Lt);
+        this.ins('!' + val.reg);
+        const u = this.litStr('undefined');
+        this.ins('store ' + slot + '+0, ' + u.reg + ' as ptr'); this.ins('!' + u.reg);
+        this.fn.jmp(Le);
+        this.fn.block(Lf);
         const r = this.fresh('r');
         this.ins(r + ' = call @__ts_bool_str(' + val.reg + ')');
         this.ins('!' + val.reg);
-        return { reg: r, ty: STR };
+        this.ins('store ' + slot + '+0, ' + r + ' as ptr'); this.ins('!' + r);
+        this.fn.jmp(Le);
+        this.fn.block(Le);
+        const out = this.fresh('r');
+        this.ins(out + ' = load ' + slot + '+0 as ptr');
+        return { reg: out, ty: STR };
       }
       case 'null': { if (val.reg) this.ins('!' + val.reg); const v = this.litStr('null'); return v; }
       case 'undef': { if (val.reg) this.ins('!' + val.reg); return this.litStr('undefined'); }
@@ -14915,6 +14982,78 @@ export function coerceArg(c, v, p) {
     const cv = c.coerce(v, p.ty);
     return [cv.reg, cv.present || c.constI64(1)];
   }
+  // (any-absent-residual) A defaulted parameter must see absence, not a
+  // JS conversion of it: any-typed undefined coerced to string became
+  // the literal 'undefined' and the callee default never fired. Pass
+  // the per-type sentinel (as for a missing argument) when the
+  // argument is undef-typed or an any/opt(any) undefined box; null
+  // (tag 3 / present 2) still converts normally and never triggers.
+  if (p.def && (v.ty.k === 'undef' || v.ty.k === 'any' ||
+      (v.ty.k === 'opt' && v.ty.inner.k === 'any' && v.present))) {
+    if (v.ty.k === 'undef') {
+      if (v.reg) c.ins('!' + v.reg);
+      return sentinelArg(c, p);
+    }
+    const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
+    const Le = c.newLabel('DAE');
+    const storeSentinel = () => {
+      const z = c.undefSentinel(p.ty);
+      c.ins('store ' + slot + '+0, ' + z + ' as ' + saTy(p.ty)); c.ins('!' + z);
+      c.fn.jmp(Le);
+    };
+    const storeCoerced = (val) => {
+      const cv = c.coerce(val, p.ty);
+      c.ins('store ' + slot + '+0, ' + cv.reg + ' as ' + saTy(p.ty)); c.ins('!' + cv.reg);
+      if (cv.present) c.ins('!' + cv.present);
+      c.fn.jmp(Le);
+    };
+    const checkAnyBox = (reg, presentReg) => {
+      const isZero = c.fresh('r'); c.ins(isZero + ' = eq ' + reg + ', 0');
+      const Lz = c.newLabel('DAZ'), Lnz = c.newLabel('DANZ');
+      c.fn.br(isZero, Lz, Lnz);
+      c.fn.block(Lz);
+      c.ins('!' + reg);
+      if (presentReg) c.ins('!' + presentReg);
+      storeSentinel();
+      c.fn.block(Lnz);
+      const tag = c.fresh('r'); c.ins(tag + ' = load ' + reg + '+0 as i64');
+      const isU = c.fresh('r'); c.ins(isU + ' = eq ' + tag + ', 4'); c.ins('!' + tag);
+      const Lu = c.newLabel('DAU'), Lp = c.newLabel('DAP');
+      c.fn.br(isU, Lu, Lp);
+      c.fn.block(Lu);
+      c.ins('!' + reg);
+      if (presentReg) c.ins('!' + presentReg);
+      storeSentinel();
+      c.fn.block(Lp);
+      if (presentReg) c.ins('!' + presentReg);
+      storeCoerced({ reg, ty: ANY });
+    };
+    if (v.ty.k === 'any') {
+      checkAnyBox(v.reg, null);
+    } else {
+      // opt(any): present 0 is undefined-absent, present 2 null-absent
+      // (converts, no trigger), present 1 checks the box tag.
+      const isAbs = c.fresh('r'); c.ins(isAbs + ' = eq ' + v.present + ', 0');
+      const La = c.newLabel('DAA'), Lna = c.newLabel('DANA');
+      c.fn.br(isAbs, La, Lna);
+      c.fn.block(La);
+      if (v.reg) c.ins('!' + v.reg);
+      c.ins('!' + v.present);
+      storeSentinel();
+      c.fn.block(Lna);
+      const isNullP = c.fresh('r'); c.ins(isNullP + ' = eq ' + v.present + ', 2');
+      const Ln = c.newLabel('DAN'), Lchk = c.newLabel('DAC');
+      c.fn.br(isNullP, Ln, Lchk);
+      c.fn.block(Ln);
+      storeCoerced(v);
+      c.fn.block(Lchk);
+      checkAnyBox(v.reg, v.present);
+    }
+    c.fn.block(Le);
+    const out = c.fresh('r');
+    c.ins(out + ' = load ' + slot + '+0 as ' + saTy(p.ty));
+    return [out];
+  }
   const cv = c.coerce(v, p.ty);
   return [cv.reg];
 }
@@ -15098,8 +15237,37 @@ export function printValue(c, v, err) {
   const P = err ? '@__ts_eprint_' : '@__ts_print_';
   switch (v.ty.k) {
     case 'str': c.ins('call ' + P + 'str(' + v.reg + ')'); c.ins('!' + v.reg); return;
-    case 'num': case 'enum': c.ins('call ' + P + 'num(' + v.reg + ')'); c.ins('!' + v.reg); return;
-    case 'bool': c.ins('call ' + P + 'bool(' + v.reg + ')'); c.ins('!' + v.reg); return;
+    case 'num': case 'enum': {
+      // (any-absent-residual) sentinel NaN bits print as undefined.
+      const bits = c.fresh('r'); c.ins(bits + ' = bitcast ' + v.reg + ' as u64');
+      const isSent = c.fresh('r'); c.ins(isSent + ' = eq ' + bits + ', ' + UNDEF_NUM_BITS); c.ins('!' + bits);
+      const Lt = c.newLabel('PVNT'), Lf = c.newLabel('PVNF'), Le = c.newLabel('PVNE');
+      c.fn.br(isSent, Lt, Lf);
+      c.fn.block(Lt);
+      c.ins('!' + v.reg);
+      c.ins('call ' + P + 'const(&TSC_UNDEF_S, 9)');
+      c.fn.jmp(Le);
+      c.fn.block(Lf);
+      c.ins('call ' + P + 'num(' + v.reg + ')'); c.ins('!' + v.reg);
+      c.fn.jmp(Le);
+      c.fn.block(Le);
+      return;
+    }
+    case 'bool': {
+      // (any-absent-residual) bool sentinel -1 prints as undefined.
+      const isSent = c.fresh('r'); c.ins(isSent + ' = eq ' + v.reg + ', -1');
+      const Lt = c.newLabel('PVBT'), Lf = c.newLabel('PVBF'), Le = c.newLabel('PVBE');
+      c.fn.br(isSent, Lt, Lf);
+      c.fn.block(Lt);
+      c.ins('!' + v.reg);
+      c.ins('call ' + P + 'const(&TSC_UNDEF_S, 9)');
+      c.fn.jmp(Le);
+      c.fn.block(Lf);
+      c.ins('call ' + P + 'bool(' + v.reg + ')'); c.ins('!' + v.reg);
+      c.fn.jmp(Le);
+      c.fn.block(Le);
+      return;
+    }
     case 'null': if (v.reg) c.ins('!' + v.reg); c.ins('call ' + P + 'const(&TSC_NULL_S, 4)'); return;
     case 'undef': if (v.reg) c.ins('!' + v.reg); c.ins('call ' + P + 'const(&TSC_UNDEF_S, 9)'); return;
     case 'date': {
