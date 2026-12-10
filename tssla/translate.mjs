@@ -10073,6 +10073,7 @@ export class Ctx {
         if (t.k !== 'opt' && presentWord === 2 && (t.k === 'num' || t.k === 'enum')) { z = this.fresh('r'); this.ins(z + ' = 0.0'); }
         else if (t.k !== 'opt' && presentWord === 2 && t.k === 'bool') z = this.constI64(0);
         else if (t.k !== 'opt' && presentWord === 2 && t.k === 'str') z = this.litStr('null').reg;
+        else if (t.k !== 'opt' && presentWord === 0 && innerT.k === 'str') z = this.litStr('undefined').reg;
         else z = this.undefSentinel(innerT);
         this.ins('store ' + slot + '+0, ' + z + ' as ' + saTy(innerT)); this.ins('!' + z);
         if (pslot) this.ins('store ' + pslot + '+0, ' + presentWord + ' as i64');
@@ -10197,6 +10198,7 @@ export class Ctx {
         else if (isNullKind && (t.k === 'num' || t.k === 'enum')) { z = this.fresh('r'); this.ins(z + ' = 0.0'); }
         else if (isNullKind && t.k === 'bool') z = this.constI64(0);
         else if (isNullKind && t.k === 'str') z = this.litStr('null').reg;
+        else if (!isNullKind && t.k === 'str') z = this.litStr('undefined').reg;
         else z = this.undefSentinel(t);
         storeVal(z);
       };
@@ -13075,6 +13077,44 @@ export function binaryOp(c, op, l, r) {
 export function genLogical(c, e) {
   const l = genExpr(c, e.left);
   if (e.operator === '??') {
+    if (l.ty.k === 'any') {
+      // (any-absent) ?? on any returned the left box unevaluated-right:
+      // an absent any (tag 4, or null tag 3) must fall through to the
+      // right operand per JS nullish semantics.
+      const resTy = mergeTypes(ANY, typeOfExpr(c, e.right));
+      const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
+      const isz = c.fresh('r'); c.ins(isz + ' = eq ' + l.reg + ', 0');
+      const Lz = c.newLabel('NAZ'), Lnz = c.newLabel('NANZ'), Lr2 = c.newLabel('NAR'), Ll = c.newLabel('NAL'), Le = c.newLabel('NAE');
+      c.fn.br(isz, Lz, Lnz);
+      c.fn.block(Lz);
+      c.ins('!' + l.reg);
+      c.fn.jmp(Lr2);
+      c.fn.block(Lnz);
+      const tag = c.fresh('r'); c.ins(tag + ' = load ' + l.reg + '+0 as i64');
+      const isU = c.fresh('r'); c.ins(isU + ' = eq ' + tag + ', 4');
+      const isN = c.fresh('r'); c.ins(isN + ' = eq ' + tag + ', 3'); c.ins('!' + tag);
+      const nullish = c.fresh('r'); c.ins(nullish + ' = or ' + isU + ', ' + isN);
+      c.ins('!' + isU); c.ins('!' + isN);
+      const Ln2 = c.newLabel('NAN2');
+      c.fn.br(nullish, Ln2, Ll);
+      c.fn.block(Ln2);
+      c.ins('!' + l.reg);
+      c.fn.jmp(Lr2);
+      c.fn.block(Ll);
+      const v1 = c.coerce(l, resTy);
+      c.ins('store ' + slot + '+0, ' + v1.reg + ' as ' + saTyVal(resTy)); c.ins('!' + v1.reg);
+      if (v1.present) c.ins('!' + v1.present);
+      c.fn.jmp(Le);
+      c.fn.block(Lr2);
+      let v2 = genExpr(c, e.right);
+      v2 = c.coerce(v2, resTy);
+      c.ins('store ' + slot + '+0, ' + v2.reg + ' as ' + saTyVal(resTy)); c.ins('!' + v2.reg);
+      if (v2.present) c.ins('!' + v2.present);
+      c.fn.jmp(Le);
+      c.fn.block(Le);
+      const out = c.fresh('r'); c.ins(out + ' = load ' + slot + '+0 as ' + saTyVal(resTy));
+      return { reg: out, ty: resTy };
+    }
     if (l.ty.k !== 'opt' && l.ty.k !== 'null' && l.ty.k !== 'undef') return l;
     if (l.ty.k === 'null' || l.ty.k === 'undef') { if (l.reg) c.ins('!' + l.reg); return genExpr(c, e.right); }
     // opt: present ? inner value : right
@@ -13785,11 +13825,28 @@ export function arrIndexRead(c, base, bt, idx) {
     c.ins('!' + o2);
     const v = c.fresh('r'); c.ins(v + ' = load ' + pp + '+0 as ptr');
     c.ins('!' + pp);
+    // (any-absent, JEV producer_undef_box 0.74/0.76 + convert_at_read
+    // 0.26/0.31) The 0-pointer sentinel segfaulted every consumer that
+    // dereferences the any box tag (print/toStr, typeof, truthiness,
+    // param/field/array stores). Yield a real tag-4 undefined box on
+    // OOB and for in-bounds hole slots (grow fill stores 0), so absent
+    // any is ordinary JS undefined for all existing consumers; the
+    // sentinel never escapes the read. any->opt/scalar coerce already
+    // treats tag 4 as absent, same as reg 0.
+    const isHole = c.fresh('r'); c.ins(isHole + ' = eq ' + v + ', 0');
+    const Lh = c.newLabel('AIH'), Lk = c.newLabel('AIK');
+    c.fn.br(isHole, Lh, Lk);
+    c.fn.block(Lh);
+    c.ins('!' + v);
+    const hb = c.boxAny({ reg: null, ty: UNDEF });
+    c.ins('store ' + slot + '+0, ' + hb + ' as ptr'); c.ins('!' + hb);
+    c.fn.jmp(Lm);
+    c.fn.block(Lk);
     c.ins('store ' + slot + '+0, ' + v + ' as ptr'); c.ins('!' + v);
     c.fn.jmp(Lm);
     c.fn.block(Lx);
     c.ins('!' + ii);
-    const z = c.constI64(0);
+    const z = c.boxAny({ reg: null, ty: UNDEF });
     c.ins('store ' + slot + '+0, ' + z + ' as ptr'); c.ins('!' + z);
     c.fn.jmp(Lm);
     c.fn.block(Lm);
@@ -13888,7 +13945,10 @@ export function arrIndexRead(c, base, bt, idx) {
   c.fn.jmp(Lm);
   c.fn.block(Lx);
   c.ins('!' + ii);
-  const z = undefValue(c, elem);
+  // (any-absent) tuple reads return ANY with no present register, so
+  // the OOB 0 sentinel segfaulted tag consumers exactly like any[];
+  // yield the tag-4 undefined box.
+  const z = isTup ? { reg: c.boxAny({ reg: null, ty: UNDEF }), ty: ANY } : undefValue(c, elem);
   c.ins('store ' + slot + '+0, ' + z.reg + ' as ' + saTyVal(elem));
   c.ins('!' + z.reg);
   if (pslot) { c.ins('store ' + pslot + '+0, 0 as i64'); if (z.present) c.ins('!' + z.present); }
@@ -13896,6 +13956,25 @@ export function arrIndexRead(c, base, bt, idx) {
   c.fn.block(Lm);
   const out = c.fresh('r'); c.ins(out + ' = load ' + slot + '+0 as ' + saTyVal(elem));
   if (pslot) { const pr = c.fresh('r'); c.ins(pr + ' = load ' + pslot + '+0 as i64'); return { reg: out, ty: elem.k === 'opt' ? elem : optT(elem), present: pr }; }
+  if (isTup) {
+    // (any-absent) a 0 tuple slot (absent write before this fix, or a
+    // sentinel store) is undefined, not a box pointer to dereference.
+    const isz = c.fresh('r'); c.ins(isz + ' = eq ' + out + ', 0');
+    const tslot = c.fresh('s'); c.ins(tslot + ' = stack_alloc 8');
+    const Lz = c.newLabel('TOZ'), Le2 = c.newLabel('TOE'), Lm2 = c.newLabel('TOM2');
+    c.fn.br(isz, Lz, Le2);
+    c.fn.block(Lz);
+    c.ins('!' + out);
+    const zb = c.boxAny({ reg: null, ty: UNDEF });
+    c.ins('store ' + tslot + '+0, ' + zb + ' as ptr'); c.ins('!' + zb);
+    c.fn.jmp(Lm2);
+    c.fn.block(Le2);
+    c.ins('store ' + tslot + '+0, ' + out + ' as ptr'); c.ins('!' + out);
+    c.fn.jmp(Lm2);
+    c.fn.block(Lm2);
+    const tout = c.fresh('r'); c.ins(tout + ' = load ' + tslot + '+0 as ptr');
+    return { reg: tout, ty: ANY };
+  }
   return { reg: out, ty: elem };
 }
 export function arrIndexWrite(c, base, bt, idx, val, wb) {
@@ -21179,7 +21258,9 @@ export function undefValue(c, ty) {
 export function extractElem(c, srcVal, i, elemTy) {
   const srcTy = srcVal.ty;
   if (srcTy.k === 'tup') {
-    if (i >= srcTy.elems.length) return undefValue(c, elemTy);
+    // (any-absent) destructuring shortage into an any binding yielded
+    // the 0 sentinel and segfaulted print/typeof; undefined box.
+    if (i >= srcTy.elems.length) return elemTy.k === 'any' ? { reg: c.boxAny({ reg: null, ty: UNDEF }), ty: ANY } : undefValue(c, elemTy);
     // load with the element's own type (arrIndexRead would load as ptr,
     // which corrupts numeric elements at the LLVM backend)
     const inner = elemTy.k === 'opt' ? elemTy.inner : elemTy;
@@ -21219,7 +21300,8 @@ export function extractElem(c, srcVal, i, elemTy) {
     c.fn.jmp(Lm);
     c.fn.block(Lx);
     c.ins('!' + ii);
-    const z = undefValue(c, elemTy);
+    // (any-absent) same shortage sentinel through the array path.
+    const z = elemTy.k === 'any' ? { reg: c.boxAny({ reg: null, ty: UNDEF }), ty: ANY } : undefValue(c, elemTy);
     c.ins('store ' + slot + '+0, ' + z.reg + ' as ' + saTy(elemTy.k === 'opt' ? elemTy.inner : elemTy));
     c.ins('!' + z.reg);
     if (pslot) { c.ins('store ' + pslot + '+0, 0 as i64'); if (z.present) c.ins('!' + z.present); }
