@@ -10194,7 +10194,13 @@ export class Ctx {
       };
       const storeAbsent = (isNullKind) => {
         let z;
-        if (t.k === 'obj' || t.k === 'arr') z = zeroObjArr();
+        // (typed-slot-eq, JEV zero_sentinel 0.8/0.8) undefined-kind
+        // absent into arr/obj is the 0 sentinel so eq/typeof/truthy
+        // read undefined; the zero/empty substitute read as a present
+        // empty value. Downstream deref traps, as JS throws TypeError
+        // on undefined.length/field. Null-kind keeps the substitute.
+        if ((t.k === 'obj' || t.k === 'arr') && !isNullKind) z = this.undefSentinel(t);
+        else if (t.k === 'obj' || t.k === 'arr') z = zeroObjArr();
         else if (isNullKind && (t.k === 'num' || t.k === 'enum')) { z = this.fresh('r'); this.ins(z + ' = 0.0'); }
         else if (isNullKind && t.k === 'bool') z = this.constI64(0);
         else if (isNullKind && t.k === 'str') z = this.litStr('null').reg;
@@ -11297,7 +11303,16 @@ export class Ctx {
   truthy(val) {
     const c = this.fresh('r');
     switch (val.ty.k) {
-      case 'bool': this.ins(c + ' = ne ' + val.reg + ', 0'); this.ins('!' + val.reg); return c;
+      case 'bool': {
+        // (typed-slot-eq) absent bool sentinel -1 is undefined: falsy.
+        // Explicit false (0) stays falsy, true (1) stays truthy.
+        const nz = this.fresh('r'); this.ins(nz + ' = ne ' + val.reg + ', 0');
+        const ns = this.fresh('r'); this.ins(ns + ' = ne ' + val.reg + ', -1');
+        this.ins('!' + val.reg);
+        this.ins(c + ' = and ' + nz + ', ' + ns);
+        this.ins('!' + nz); this.ins('!' + ns);
+        return c;
+      }
       case 'num': case 'enum': {
         const nz = this.fresh('r');
         this.ins(nz + ' = fcmp_ne ' + val.reg + ', 0.0');
@@ -12648,6 +12663,23 @@ export function strictEq(c, l, r, negate) {
     return finish(res.reg);
   }
   if ((l.ty.k === 'null' || l.ty.k === 'undef') || (r.ty.k === 'null' || r.ty.k === 'undef')) {
+    // (typed-slot-eq) a typed slot holding the absent sentinel IS
+    // undefined in JS: x === undefined must test the sentinel (num NaN
+    // bits / bool -1 / ptr 0), not answer constant false. x === null
+    // stays false -- absent is undefined, not null (a real null in a
+    // ptr slot shares the 0 sentinel; registered ambiguity). A string
+    // slot never holds a sentinel (any-absent converts to the literal
+    // 'undefined'), so its test stays false; registered.
+    const undefSide = l.ty.k === 'undef' ? l : (r.ty.k === 'undef' ? r : null);
+    const other = undefSide === l ? r : l;
+    if (undefSide && other.ty.k !== 'null' && other.ty.k !== 'undef' && other.ty.k !== 'date' && other.reg) {
+      const cond = isUndefCond(c, other);
+      if (l.reg) c.ins('!' + l.reg);
+      if (r.reg) c.ins('!' + r.reg);
+      c.ins(out + ' = zext ' + cond + ' as i64');
+      c.ins('!' + cond);
+      return finish(out);
+    }
     const same = l.ty.k === r.ty.k;
     if (l.reg) c.ins('!' + l.reg);
     if (r.reg) c.ins('!' + r.reg);
@@ -12980,6 +13012,16 @@ function isNullishVal(c, v) {
   if (v.ty.k === 'null' || v.ty.k === 'undef') { if (v.reg) c.ins('!' + v.reg); c.ins(out + ' = 1'); return out; }
   // (opt-null-flavor) both absent kinds are nullish
   if (v.ty.k === 'opt') { c.ins(out + ' = ne ' + v.present + ', 1'); c.ins('!' + v.present); if (v.reg) c.ins('!' + v.reg); return out; }
+  // (typed-slot-eq) an absent typed slot is undefined, hence nullish:
+  // x == null / x == undefined test the sentinel. Canonical NaN/false
+  // are not nullish and do not match the sentinel.
+  if (v.reg && v.ty.k !== 'date' && v.ty.k !== 'union' && v.ty.k !== 'any') {
+    const cond = isUndefCond(c, v);
+    c.ins('!' + v.reg);
+    c.ins(out + ' = zext ' + cond + ' as i64');
+    c.ins('!' + cond);
+    return out;
+  }
   if (v.reg) c.ins('!' + v.reg);
   c.ins(out + ' = 0');
   return out;
@@ -13360,6 +13402,29 @@ export function unionToStr(c, v) {
 }
 export function typeofValue(c, v) {
   if (v.ty.k === 'lit') { if (v.reg) c.ins('!' + v.reg); return c.litStr(typeof v.ty.value); }
+  // (typed-slot-eq) an absent typed slot is undefined: typeof tests the
+  // sentinel before answering the static kind. String slots hold the
+  // literal 'undefined' instead of a sentinel, so they still answer
+  // 'string' (registered conversion residual).
+  const sentKind = { num: 'number', enum: 'number', str: 'string', bool: 'boolean', fn: 'function', sym: 'symbol' }[v.ty.k];
+  if (sentKind && v.reg) {
+    const cond = isUndefCond(c, v);
+    c.ins('!' + v.reg);
+    const resSlot = c.fresh('s'); c.ins(resSlot + ' = stack_alloc 8');
+    const Lt = c.newLabel('TSUT'), Lf = c.newLabel('TSUF'), Le = c.newLabel('TSUE');
+    c.fn.br(cond, Lt, Lf);
+    c.fn.block(Lt);
+    const su = c.litStr('undefined');
+    c.ins('store ' + resSlot + '+0, ' + su.reg + ' as ptr'); c.ins('!' + su.reg);
+    c.fn.jmp(Le);
+    c.fn.block(Lf);
+    const sk = c.litStr(sentKind);
+    c.ins('store ' + resSlot + '+0, ' + sk.reg + ' as ptr'); c.ins('!' + sk.reg);
+    c.fn.jmp(Le);
+    c.fn.block(Le);
+    const out = c.fresh('r'); c.ins(out + ' = load ' + resSlot + '+0 as ptr');
+    return { reg: out, ty: STR };
+  }
   switch (v.ty.k) {
     case 'num': case 'enum': if (v.reg) c.ins('!' + v.reg); return c.litStr('number');
     case 'str': if (v.reg) c.ins('!' + v.reg); return c.litStr('string');
@@ -13429,7 +13494,27 @@ export function typeofValue(c, v) {
       const out = c.fresh('r'); c.ins(out + ' = load ' + resSlot + '+0 as ptr');
       return { reg: out, ty: STR };
     }
-    default: if (v.reg) c.ins('!' + v.reg); return c.litStr('object');
+    default: {
+      if (v.reg && v.ty.k !== 'date') {
+        const cond = isUndefCond(c, v);
+        c.ins('!' + v.reg);
+        const resSlot = c.fresh('s'); c.ins(resSlot + ' = stack_alloc 8');
+        const Lt = c.newLabel('TSUT'), Lf = c.newLabel('TSUF'), Le = c.newLabel('TSUE');
+        c.fn.br(cond, Lt, Lf);
+        c.fn.block(Lt);
+        const su = c.litStr('undefined');
+        c.ins('store ' + resSlot + '+0, ' + su.reg + ' as ptr'); c.ins('!' + su.reg);
+        c.fn.jmp(Le);
+        c.fn.block(Lf);
+        const sk = c.litStr('object');
+        c.ins('store ' + resSlot + '+0, ' + sk.reg + ' as ptr'); c.ins('!' + sk.reg);
+        c.fn.jmp(Le);
+        c.fn.block(Le);
+        const out = c.fresh('r'); c.ins(out + ' = load ' + resSlot + '+0 as ptr');
+        return { reg: out, ty: STR };
+      }
+      if (v.reg) c.ins('!' + v.reg); return c.litStr('object');
+    }
   }
 }
 export function genUnary(c, e) {
