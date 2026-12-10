@@ -13246,6 +13246,17 @@ export function genBinary(c, e) {
     const ci = findClass(c.fc, e.right.name);
     if (!ci) throw unsupported('INSTANCEOF', 'rhs not a class');
     if (!l.reg) { return { reg: c.constI64(0), ty: BOOL }; }
+    // (d30, JEV return_false 0.83/0.86) A primitive lhs is never an
+    // instance of a declared class: answer false instead of loading
+    // the scalar register as a vtable pointer (num TRAP bad SA,
+    // bool CRASH load 1+0, str OK-by-luck reading the string header).
+    const __instScalar = ['num', 'enum', 'bool', 'str', 'date', 'lit', 'sym'];
+    if (__instScalar.includes(l.ty.k) ||
+        (l.ty.k === 'opt' && __instScalar.includes(l.ty.inner.k))) {
+      if (l.present) c.ins('!' + l.present);
+      c.ins('!' + l.reg);
+      return { reg: c.constI64(0), ty: BOOL };
+    }
     // (cxxviii) the old walk compared the object's vtable against the RHS
     // class and its SUPERclasses -- the exact inverse of instanceof
     // (subclass-vs-base answered false, base-vs-subclass true). Compare
@@ -13359,8 +13370,12 @@ export function genBinary(c, e) {
       c.ins(chk + ' = ne ' + l.present + ', 1'); // (opt-null-flavor) absent = present 0 or 2
       c.ins('!' + l.present);
     } else {
-      // class object or union box: a null pointer is the null member.
-      c.ins(chk + ' = eq ' + l.reg + ', 0');
+      // class object or union box: absent (0) or null sentinel (1)
+      // answers false instead of loading the sentinel as a vtable.
+      const chk0 = c.fresh('r'); c.ins(chk0 + ' = eq ' + l.reg + ', 0');
+      const chk1 = c.fresh('r'); c.ins(chk1 + ' = eq ' + l.reg + ', 1');
+      c.ins(chk + ' = or ' + chk0 + ', ' + chk1);
+      c.ins('!' + chk0); c.ins('!' + chk1);
     }
     c.fn.br(chk, Lnull, Lchk);
     c.fn.block(Lnull);

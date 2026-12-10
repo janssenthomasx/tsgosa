@@ -1,0 +1,19 @@
+{
+  "model": "jev-1.14.0",
+  "answers": {
+    "scalar_instanceof": {
+      "type": "choice",
+      "choice": "return_false",
+      "confidence": 0.86,
+      "probabilities": {
+        "return_false": 0.91,
+        "reject_loud": 0.07,
+        "num_bool_only": 0.02
+      }
+    }
+  },
+  "usage": {
+    "input_tokens": 558,
+    "output_tokens": 47
+  }
+}
