@@ -10073,7 +10073,7 @@ export class Ctx {
         if (t.k !== 'opt' && presentWord === 2 && (t.k === 'num' || t.k === 'enum')) { z = this.fresh('r'); this.ins(z + ' = 0.0'); }
         else if (t.k !== 'opt' && presentWord === 2 && t.k === 'bool') z = this.constI64(0);
         else if (t.k !== 'opt' && presentWord === 2 && t.k === 'str') z = this.litStr('null').reg;
-        else if (t.k !== 'opt' && presentWord === 0 && innerT.k === 'str') z = this.litStr('undefined').reg;
+        else if (t.k !== 'opt' && presentWord === 0 && innerT.k === 'str') z = this.undefSentinel(innerT); // (string-slot) 0 sentinel, consumers guard
         else z = this.undefSentinel(innerT);
         this.ins('store ' + slot + '+0, ' + z + ' as ' + saTy(innerT)); this.ins('!' + z);
         if (pslot) this.ins('store ' + pslot + '+0, ' + presentWord + ' as i64');
@@ -10204,7 +10204,7 @@ export class Ctx {
         else if (isNullKind && (t.k === 'num' || t.k === 'enum')) { z = this.fresh('r'); this.ins(z + ' = 0.0'); }
         else if (isNullKind && t.k === 'bool') z = this.constI64(0);
         else if (isNullKind && t.k === 'str') z = this.litStr('null').reg;
-        else if (!isNullKind && t.k === 'str') z = this.litStr('undefined').reg;
+        else if (!isNullKind && t.k === 'str') z = this.undefSentinel(t); // (string-slot) 0 sentinel, consumers guard
         else z = this.undefSentinel(t);
         storeVal(z);
       };
@@ -10906,6 +10906,30 @@ export class Ctx {
     if (val.ty.k === 'lit') val = { reg: val.reg, ty: val.ty.base, present: val.present };
     const tag = { num: 0, str: 1, bool: 2, null: 3, undef: 4, arr: 5, obj: 6, cls: 6, fn: 7, sym: 8, enum: 0, tup: 5 }[val.ty.k];
     if (tag === undefined) { return val.reg; }
+    if (val.ty.k === 'str') {
+      // (string-slot) absent string slot boxes as undefined (tag 4),
+      // not as a string with a 0 payload every any consumer derefs.
+      const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+      const isZero = this.fresh('r'); this.ins(isZero + ' = eq ' + val.reg + ', 0');
+      const Lz = this.newLabel('BAZ'), Lnz = this.newLabel('BANZ'), Le = this.newLabel('BAE');
+      this.fn.br(isZero, Lz, Lnz);
+      this.fn.block(Lz);
+      this.ins('!' + val.reg);
+      const bu = this.boxAny({ reg: null, ty: UNDEF });
+      this.ins('store ' + slot + '+0, ' + bu + ' as ptr'); this.ins('!' + bu);
+      this.fn.jmp(Le);
+      this.fn.block(Lnz);
+      const b2 = this.fresh('r');
+      this.ins(b2 + ' = alloc 16');
+      this.ins('store ' + b2 + '+0, 1 as i64');
+      this.ins('store ' + b2 + '+8, ' + val.reg + ' as ptr');
+      this.ins('!' + val.reg);
+      this.ins('store ' + slot + '+0, ' + b2 + ' as ptr'); this.ins('!' + b2);
+      this.fn.jmp(Le);
+      this.fn.block(Le);
+      const out = this.fresh('r'); this.ins(out + ' = load ' + slot + '+0 as ptr');
+      return out;
+    }
     const b = this.fresh('r');
     this.ins(b + ' = alloc 16');
     this.ins('store ' + b + '+0, ' + tag + ' as i64');
@@ -11324,11 +11348,25 @@ export class Ctx {
         return c;
       }
       case 'str': {
+        // (string-slot) absent string slot is the 0 sentinel: falsy,
+        // never dereferenced. Present string judges by length.
+        const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+        const isZero = this.fresh('r'); this.ins(isZero + ' = eq ' + val.reg + ', 0');
+        const Lz = this.newLabel('TSZ'), Lnz = this.newLabel('TSNZ'), Le = this.newLabel('TSE2');
+        this.fn.br(isZero, Lz, Lnz);
+        this.fn.block(Lz);
+        this.ins('!' + val.reg);
+        this.ins('store ' + slot + '+0, 0 as i64');
+        this.fn.jmp(Le);
+        this.fn.block(Lnz);
         const n = this.fresh('r');
         this.ins(n + ' = load ' + val.reg + '+0 as u64');
         this.ins('!' + val.reg);
-        this.ins(c + ' = ne ' + n + ', 0');
-        this.ins('!' + n);
+        const nz = this.fresh('r'); this.ins(nz + ' = ne ' + n + ', 0'); this.ins('!' + n);
+        this.ins('store ' + slot + '+0, ' + nz + ' as i64'); this.ins('!' + nz);
+        this.fn.jmp(Le);
+        this.fn.block(Le);
+        this.ins(c + ' = load ' + slot + '+0 as i64');
         return c;
       }
       case 'null': case 'undef': this.ins(c + ' = 0'); if (val.reg) this.ins('!' + val.reg); return c;
@@ -11430,7 +11468,26 @@ export class Ctx {
   }
   toStr(val) {
     switch (val.ty.k) {
-      case 'str': return val;
+      case 'str': {
+        // (string-slot) absent string slot (0 sentinel) stringifies as
+        // JS undefined; a present string (incl. literal 'undefined')
+        // passes through unchanged.
+        const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+        const isZero = this.fresh('r'); this.ins(isZero + ' = eq ' + val.reg + ', 0');
+        const Lz = this.newLabel('TSSZ'), Lnz = this.newLabel('TSSNZ'), Le = this.newLabel('TSSE');
+        this.fn.br(isZero, Lz, Lnz);
+        this.fn.block(Lz);
+        this.ins('!' + val.reg);
+        const u = this.litStr('undefined');
+        this.ins('store ' + slot + '+0, ' + u.reg + ' as ptr'); this.ins('!' + u.reg);
+        this.fn.jmp(Le);
+        this.fn.block(Lnz);
+        this.ins('store ' + slot + '+0, ' + val.reg + ' as ptr'); this.ins('!' + val.reg);
+        this.fn.jmp(Le);
+        this.fn.block(Le);
+        const out = this.fresh('r'); this.ins(out + ' = load ' + slot + '+0 as ptr');
+        return { reg: out, ty: STR };
+      }
       case 'num': case 'enum': {
         // (any-absent-residual) the undef sentinel NaN bit pattern in a
         // typed slot stringifies as JS undefined, not NaN (canonical
@@ -12624,8 +12681,30 @@ export function switchUnboxEq(c, boxReg, typed, bodyLabel, nextLabel) {
     cmp = c.fresh('r'); c.ins(cmp + ' = fcmp_eq ' + a + ', ' + typed.reg);
     c.ins('!' + a);
   } else if (ok === 'str') {
+    // (string-slot) absent string slot (0 sentinel) never matches a
+    // string case; guard before __ts_str_eq dereferences it.
     const a = c.fresh('r'); c.ins(a + ' = bitcast ' + payload + ' as ptr');
-    cmp = c.fresh('r'); c.ins(cmp + ' = call @__ts_str_eq(' + a + ', ' + typed.reg + ')');
+    const slot2 = c.fresh('s'); c.ins(slot2 + ' = stack_alloc 8');
+    c.ins('store ' + slot2 + '+0, 0 as i64');
+    const tz = c.fresh('r'); c.ins(tz + ' = eq ' + typed.reg + ', 0');
+    const Lz2 = c.newLabel('SWZ'), Lnz2 = c.newLabel('SWNZ'), Le2 = c.newLabel('SWE2');
+    c.fn.br(tz, Lz2, Lnz2);
+    c.fn.block(Lz2);
+    const az2 = c.fresh('r'); c.ins(az2 + ' = eq ' + a + ', 0');
+    c.ins('store ' + slot2 + '+0, ' + az2 + ' as i64'); c.ins('!' + az2);
+    c.fn.jmp(Le2);
+    c.fn.block(Lnz2);
+    const az = c.fresh('r'); c.ins(az + ' = eq ' + a + ', 0');
+    const Lpres2 = c.newLabel('SWP'), Lskip2 = c.newLabel('SWS2');
+    c.fn.br(az, Lskip2, Lpres2);
+    c.fn.block(Lskip2);
+    c.fn.jmp(Le2);
+    c.fn.block(Lpres2);
+    const eqr2 = c.fresh('r'); c.ins(eqr2 + ' = call @__ts_str_eq(' + a + ', ' + typed.reg + ')');
+    c.ins('store ' + slot2 + '+0, ' + eqr2 + ' as i64'); c.ins('!' + eqr2);
+    c.fn.jmp(Le2);
+    c.fn.block(Le2);
+    cmp = c.fresh('r'); c.ins(cmp + ' = load ' + slot2 + '+0 as i64');
     c.ins('!' + a);
   } else if (ok === 'null' || ok === 'undef') {
     cmp = c.constI64(1);
@@ -12687,8 +12766,30 @@ export function strictEq(c, l, r, negate) {
     return finish(out);
   }
   if (l.ty.k === 'str' && r.ty.k === 'str') {
-    c.ins(out + ' = call @__ts_str_eq(' + l.reg + ', ' + r.reg + ')');
+    // (string-slot) absent string slot is the 0 sentinel: undefined
+    // equals only undefined (both 0), never a present string.
+    const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
+    c.ins('store ' + slot + '+0, 0 as i64');
+    const lz = c.fresh('r'); c.ins(lz + ' = eq ' + l.reg + ', 0');
+    const Lboth = c.newLabel('SEB'), Lchk = c.newLabel('SEC'), Le = c.newLabel('SEE');
+    c.fn.br(lz, Lboth, Lchk);
+    c.fn.block(Lboth);
+    const rz2 = c.fresh('r'); c.ins(rz2 + ' = eq ' + r.reg + ', 0');
+    c.ins('store ' + slot + '+0, ' + rz2 + ' as i64'); c.ins('!' + rz2);
+    c.fn.jmp(Le);
+    c.fn.block(Lchk);
+    const rz = c.fresh('r'); c.ins(rz + ' = eq ' + r.reg + ', 0');
+    const Lpres = c.newLabel('SEP'), Lskip = c.newLabel('SES');
+    c.fn.br(rz, Lskip, Lpres);
+    c.fn.block(Lskip);
+    c.fn.jmp(Le);
+    c.fn.block(Lpres);
+    const eqr = c.fresh('r'); c.ins(eqr + ' = call @__ts_str_eq(' + l.reg + ', ' + r.reg + ')');
+    c.ins('store ' + slot + '+0, ' + eqr + ' as i64'); c.ins('!' + eqr);
+    c.fn.jmp(Le);
+    c.fn.block(Le);
     c.ins('!' + l.reg); c.ins('!' + r.reg);
+    c.ins(out + ' = load ' + slot + '+0 as i64');
     return finish(out);
   }
   if ((l.ty.k === 'num' || l.ty.k === 'enum') && (r.ty.k === 'num' || r.ty.k === 'enum')) {
@@ -12759,9 +12860,31 @@ export function taggedEq(c, l, r) {
       cmp = c.fresh('r'); c.ins(cmp + ' = fcmp_eq ' + a + ', ' + b);
       c.ins('!' + a); c.ins('!' + b);
     } else if (ok === 'str') {
+      // (string-slot) a 0 payload is the absent sentinel: equal only
+      // to another 0, never dereferenced by __ts_str_eq.
       const a = c.fresh('r'); c.ins(a + ' = bitcast ' + lp + ' as ptr');
       const b = c.fresh('r'); c.ins(b + ' = bitcast ' + rp + ' as ptr');
-      cmp = c.fresh('r'); c.ins(cmp + ' = call @__ts_str_eq(' + a + ', ' + b + ')');
+      const slot3 = c.fresh('s'); c.ins(slot3 + ' = stack_alloc 8');
+      c.ins('store ' + slot3 + '+0, 0 as i64');
+      const az3 = c.fresh('r'); c.ins(az3 + ' = eq ' + a + ', 0');
+      const Lz3 = c.newLabel('TEZ'), Lchk3 = c.newLabel('TEC3'), Le3 = c.newLabel('TEE3');
+      c.fn.br(az3, Lz3, Lchk3);
+      c.fn.block(Lz3);
+      const bz4 = c.fresh('r'); c.ins(bz4 + ' = eq ' + b + ', 0');
+      c.ins('store ' + slot3 + '+0, ' + bz4 + ' as i64'); c.ins('!' + bz4);
+      c.fn.jmp(Le3);
+      c.fn.block(Lchk3);
+      const bz3 = c.fresh('r'); c.ins(bz3 + ' = eq ' + b + ', 0');
+      const Lpres3 = c.newLabel('TEP3'), Lskip3 = c.newLabel('TES3');
+      c.fn.br(bz3, Lskip3, Lpres3);
+      c.fn.block(Lskip3);
+      c.fn.jmp(Le3);
+      c.fn.block(Lpres3);
+      const eqr3 = c.fresh('r'); c.ins(eqr3 + ' = call @__ts_str_eq(' + a + ', ' + b + ')');
+      c.ins('store ' + slot3 + '+0, ' + eqr3 + ' as i64'); c.ins('!' + eqr3);
+      c.fn.jmp(Le3);
+      c.fn.block(Le3);
+      cmp = c.fresh('r'); c.ins(cmp + ' = load ' + slot3 + '+0 as i64');
       c.ins('!' + a); c.ins('!' + b);
     } else if (o.k === 'null' || o.k === 'undef') {
       cmp = c.constI64(1);
@@ -13223,6 +13346,34 @@ export function genLogical(c, e) {
       c.fn.block(Le);
       const out = c.fresh('r'); c.ins(out + ' = load ' + slot + '+0 as ' + saTyVal(resTy));
       return { reg: out, ty: resTy };
+    }
+    if (l.ty.k === 'str') {
+      // (string-slot) absent string slot (0 sentinel) is undefined:
+      // ?? falls through to the right operand.
+      const resTy = mergeTypes(STR, typeOfExpr(c, e.right));
+      const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
+      let pslot = null;
+      if (resTy.k === 'opt') { pslot = c.fresh('s'); c.ins(pslot + ' = stack_alloc 8'); }
+      const isZero = c.fresh('r'); c.ins(isZero + ' = eq ' + l.reg + ', 0');
+      const Lz = c.newLabel('NSZ'), Lnz = c.newLabel('NSNZ'), Le = c.newLabel('NSE');
+      c.fn.br(isZero, Lz, Lnz);
+      c.fn.block(Lz);
+      c.ins('!' + l.reg);
+      let v2 = genExpr(c, e.right);
+      v2 = c.coerce(v2, resTy);
+      c.ins('store ' + slot + '+0, ' + v2.reg + ' as ' + saTyVal(resTy)); c.ins('!' + v2.reg);
+      if (pslot) { c.ins('store ' + pslot + '+0, ' + (v2.present || '1') + ' as i64'); if (v2.present) c.ins('!' + v2.present); }
+      c.fn.jmp(Le);
+      c.fn.block(Lnz);
+      const v1 = c.coerce(l, resTy);
+      c.ins('store ' + slot + '+0, ' + v1.reg + ' as ' + saTyVal(resTy)); c.ins('!' + v1.reg);
+      if (pslot) { c.ins('store ' + pslot + '+0, ' + (v1.present || '1') + ' as i64'); if (v1.present) c.ins('!' + v1.present); }
+      c.fn.jmp(Le);
+      c.fn.block(Le);
+      const out = { reg: c.fresh('r'), ty: resTy };
+      c.ins(out.reg + ' = load ' + slot + '+0 as ' + saTyVal(resTy));
+      if (pslot) { out.present = c.fresh('r'); c.ins(out.present + ' = load ' + pslot + '+0 as i64'); }
+      return out;
     }
     if (l.ty.k !== 'opt' && l.ty.k !== 'null' && l.ty.k !== 'undef') return l;
     if (l.ty.k === 'null' || l.ty.k === 'undef') { if (l.reg) c.ins('!' + l.reg); return genExpr(c, e.right); }
@@ -13722,8 +13873,8 @@ export function resolvePushTarget(c, node) {
 // this dispatch is for plain objT only.
 function objDynKeyStr(c, prop) {
   const kv = genExpr(c, prop);
-  if (kv.ty.k === 'str' || (kv.ty.k === 'lit' && kv.ty.base && kv.ty.base.k === 'str')) return kv;
-  return c.toStr(kv);
+  if (kv.ty.k === 'lit' && kv.ty.base && kv.ty.base.k === 'str') return kv;
+  return c.toStr(kv); // (string-slot) absent key stringifies 'undefined'
 }
 function objDynFieldsGuard(bt, mn) {
   const fields = bt.fields;
@@ -14516,7 +14667,8 @@ function dictKeyOf(c, e) {
   const mn = memberName(e);
   if (mn !== null) return c.litStr(mn);
   const kv = genExpr(c, e.property);
-  if (kv.ty.k === 'str' || (kv.ty.k === 'lit' && kv.ty.base.k === 'str')) return kv;
+  if (kv.ty.k === 'str') return c.toStr(kv); // (string-slot) absent key 'undefined'
+  if (kv.ty.k === 'lit' && kv.ty.base.k === 'str') return kv;
   c.dropV(kv);
   throw unsupported('DICT_KEY', 'dictionary key of ' + kv.ty.k + ' type');
 }
@@ -14721,6 +14873,35 @@ export function memberReadOf(c, e, base) {
   }
 }
 export function optChainRead(c, e, base) {
+  if (base.ty.k === 'str') {
+    // (string-slot) absent string slot (0 sentinel) is undefined:
+    // ?. short-circuits instead of dereferencing the sentinel.
+    const mt0 = typeOfMember(c, e);
+    const outTy0 = mt0.k === 'opt' ? mt0 : optT(mt0);
+    const slot0 = c.fresh('s'); c.ins(slot0 + ' = stack_alloc 8');
+    const pslot0 = c.fresh('s'); c.ins(pslot0 + ' = stack_alloc 8');
+    const isZero = c.fresh('r'); c.ins(isZero + ' = eq ' + base.reg + ', 0');
+    const Lz = c.newLabel('OCSZ'), Lnz = c.newLabel('OCSNZ'), Le = c.newLabel('OCSE');
+    c.fn.br(isZero, Lz, Lnz);
+    c.fn.block(Lz);
+    c.dropV(base);
+    c.ins('store ' + pslot0 + '+0, 0 as i64');
+    c.fn.jmp(Le);
+    c.fn.block(Lnz);
+    let v0 = memberReadOf(c, { ...e, optional: false }, base);
+    v0 = c.coerce(v0, outTy0);
+    c.ins('store ' + slot0 + '+0, ' + v0.reg + ' as ' + saTyVal(outTy0));
+    c.ins('!' + v0.reg);
+    c.ins('store ' + pslot0 + '+0, ' + (v0.present || '1') + ' as i64');
+    if (v0.present) c.ins('!' + v0.present);
+    c.fn.jmp(Le);
+    c.fn.block(Le);
+    const out0 = { reg: c.fresh('r'), ty: outTy0 };
+    c.ins(out0.reg + ' = load ' + slot0 + '+0 as ' + saTyVal(outTy0));
+    out0.present = c.fresh('r');
+    c.ins(out0.present + ' = load ' + pslot0 + '+0 as i64');
+    return out0;
+  }
   if (base.ty.k !== 'opt') {
     const v = memberReadOf(c, e, base);
     const mt = v.ty;
@@ -15321,7 +15502,21 @@ export function printValue(c, v, err) {
   if (v.ty && v.ty.k === 'any' && v.ty.unknown) throw unsupported('PRINT_OBJECT', 'console.log of tp (JS inspect format not in batch 1)');
   const P = err ? '@__ts_eprint_' : '@__ts_print_';
   switch (v.ty.k) {
-    case 'str': c.ins('call ' + P + 'str(' + v.reg + ')'); c.ins('!' + v.reg); return;
+    case 'str': {
+      // (string-slot) absent string slot (0 sentinel) prints undefined.
+      const isZero = c.fresh('r'); c.ins(isZero + ' = eq ' + v.reg + ', 0');
+      const Lz = c.newLabel('PVSZ'), Lnz = c.newLabel('PVSNZ'), Le = c.newLabel('PVSE');
+      c.fn.br(isZero, Lz, Lnz);
+      c.fn.block(Lz);
+      c.ins('!' + v.reg);
+      c.ins('call ' + P + 'const(&TSC_UNDEF_S, 9)');
+      c.fn.jmp(Le);
+      c.fn.block(Lnz);
+      c.ins('call ' + P + 'str(' + v.reg + ')'); c.ins('!' + v.reg);
+      c.fn.jmp(Le);
+      c.fn.block(Le);
+      return;
+    }
     case 'num': case 'enum': {
       // (any-absent-residual) sentinel NaN bits print as undefined.
       const bits = c.fresh('r'); c.ins(bits + ' = bitcast ' + v.reg + ' as u64');
@@ -15686,7 +15881,7 @@ export function objHasOwn(c, base, fields, baseOff, keyNode) {
   }
   if (!keyNode) { c.dropV(base); return { reg: c.constI64(0), ty: BOOL }; }
   const kv0 = genExpr(c, keyNode);
-  const kv = kv0.ty.k === 'str' ? kv0 : c.toStr(kv0);
+  const kv = c.toStr(kv0); // (string-slot) absent key 'undefined'
   const resSlot = c.fresh('s'); c.ins(resSlot + ' = stack_alloc 8');
   c.ins('store ' + resSlot + '+0, 0 as i64');
   for (const f of named) {
