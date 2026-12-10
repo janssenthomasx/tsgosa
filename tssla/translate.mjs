@@ -12987,6 +12987,11 @@ export function optEq(c, l, r, negate) {
   return { reg: out, ty: BOOL };
 }
 export function binaryOp(c, op, l, r) {
+  // (typed-oob) Index reads return opt(elem); compound-assign reaches
+  // binaryOp without genBinary's opt strip. Strip present here too --
+  // sentinel payload flows (NaN arithmetic matches JS undefined).
+  if (l.ty.k === 'opt') { if (l.present) c.ins('!' + l.present); l = { reg: l.reg, ty: l.ty.inner }; }
+  if (r.ty.k === 'opt') { if (r.present) c.ins('!' + r.present); r = { reg: r.reg, ty: r.ty.inner }; }
   const out = c.fresh('r');
   const lk = l.ty.k, rk = r.ty.k;
   if (op === '+' && (lk === 'str' || rk === 'str')) {
@@ -13694,6 +13699,12 @@ export function arrIndexRead(c, base, bt, idx) {
   if (idx.ty.k === 'any') throw unsupported('ANY_ESCAPE', 'array index of any type (6-7)');
   const ii = c.fresh('r');
   c.ins(ii + ' = fptosi ' + idx.reg + ' as i64');
+  // (typed-oob, JEV integer_check 0.86/0.88) Fractional/NaN indices read
+  // undefined in JS; fptosi alone truncates 1.5 to element 1 and NaN to
+  // garbage. Roundtrip equality fails for both.
+  const fv = c.fresh('r'); c.ins(fv + ' = sitofp ' + ii + ' as f64');
+  const isInt = c.fresh('r'); c.ins(isInt + ' = fcmp_eq ' + fv + ', ' + idx.reg);
+  c.ins('!' + fv);
   c.ins('!' + idx.reg);
   if (bt.k === 'arr' && bt.elem.k === 'any') {
     // (any-direct-opt, JEV any_elem_only 0.97/0.95) Direct any[] index had
@@ -13702,8 +13713,10 @@ export function arrIndexRead(c, base, bt, idx) {
     // sentinel, which the any->opt dispatch and undefined checks already
     // treat as absent (extractElem bounds-checks the same way).
     const len = c.fresh('r'); c.ins(len + ' = load ' + base.reg + '+0 as u64');
-    const inb = c.fresh('r'); c.ins(inb + ' = ult ' + ii + ', ' + len);
+    const ult = c.fresh('r'); c.ins(ult + ' = ult ' + ii + ', ' + len);
     c.ins('!' + len);
+    const inb = c.fresh('r'); c.ins(inb + ' = and ' + ult + ', ' + isInt);
+    c.ins('!' + ult); c.ins('!' + isInt);
     const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
     const Lr = c.newLabel('AIR'), Lx = c.newLabel('AIX'), Lm = c.newLabel('AIM');
     c.fn.br(inb, Lr, Lx);
@@ -13727,40 +13740,82 @@ export function arrIndexRead(c, base, bt, idx) {
     const out = c.fresh('r'); c.ins(out + ' = load ' + slot + '+0 as ptr');
     return { reg: out, ty: ANY };
   }
+  // (typed-oob, JEV uniform_all_elem 0.98/0.97 + static_len_check
+  // 0.60/0.58) Typed element reads had no bounds check: ns[5] loaded
+  // garbage past the array (SILENT, or CRASH for ptr-shaped elems).
+  // Mirror extractElem: ult len (tuple: static elems length, no header)
+  // and integer index, else yield undefValue(elem) -- opt present=0,
+  // num/enum NaN sentinel, bool -1, ptr kinds 0 -- the type's undefined
+  // equivalent, aligned to Node.
+  const isTup = bt.k === 'tup';
+  const elem = isTup ? ANY : bt.elem;
+  let ult;
+  if (isTup) {
+    ult = c.fresh('r'); c.ins(ult + ' = ult ' + ii + ', ' + bt.elems.length);
+  } else {
+    const len = c.fresh('r'); c.ins(len + ' = load ' + base.reg + '+0 as u64');
+    ult = c.fresh('r'); c.ins(ult + ' = ult ' + ii + ', ' + len);
+    c.ins('!' + len);
+  }
+  const inb = c.fresh('r'); c.ins(inb + ' = and ' + ult + ', ' + isInt);
+  c.ins('!' + ult); c.ins('!' + isInt);
+  const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
+  // (typed-oob, JEV opt_value_only 0.40/0.41) The sentinel alone is not
+  // observable: consumers key on the static elem type (===undefined
+  // false, print NaN, opt param present=1). Return opt(elem) so present
+  // carries absence, like dict reads; binary ops strip present and the
+  // sentinel payload flows, coerce dispatches on present.
+  const pslot = isTup ? null : (() => { const s2 = c.fresh('s'); c.ins(s2 + ' = stack_alloc 8'); return s2; })();
+  const Lr = c.newLabel('TOR'), Lx = c.newLabel('TOX'), Lm = c.newLabel('TOM');
+  c.fn.br(inb, Lr, Lx);
+  c.fn.block(Lr);
   const eo = c.fresh('r');
-  if (bt.k === 'tup') {
+  if (isTup) {
     c.ins(eo + ' = mul ' + ii + ', 8');
     c.ins('!' + ii);
     const p = c.fresh('r');
     c.ins(p + ' = ptr_add ' + base.reg + ', ' + eo);
     c.ins('!' + eo);
-    const ety = ANY;
     const v = c.fresh('r');
-    c.ins(v + ' = load ' + p + '+0 as ' + saTy(ety));
+    c.ins(v + ' = load ' + p + '+0 as ' + saTy(ANY));
     c.ins('!' + p);
-    return { reg: v, ty: ety };
+    c.ins('store ' + slot + '+0, ' + v + ' as ptr'); c.ins('!' + v);
+  } else {
+    const st = arrElemStride(elem);
+    c.ins(eo + ' = mul ' + ii + ', ' + st);
+    c.ins('!' + ii);
+    const o2 = c.fresh('r');
+    c.ins(o2 + ' = add ' + eo + ', 16');
+    c.ins('!' + eo);
+    const p = c.fresh('r');
+    c.ins(p + ' = ptr_add ' + base.reg + ', ' + o2);
+    c.ins('!' + o2);
+    const v = c.fresh('r');
+    c.ins(v + ' = load ' + p + '+0 as ' + saTyVal(elem));
+    c.ins('store ' + slot + '+0, ' + v + ' as ' + saTyVal(elem)); c.ins('!' + v);
+    if (elem.k === 'opt') {
+      // (cxxiv-fix, store_present) opt elements carry presence in the
+      // slot (payload +0, present i64 +8); the read rebuilds it.
+      const pr = c.fresh('r');
+      c.ins(pr + ' = load ' + p + '+8 as i64');
+      c.ins('store ' + pslot + '+0, ' + pr + ' as i64'); c.ins('!' + pr);
+    } else {
+      c.ins('store ' + pslot + '+0, 1 as i64');
+    }
+    c.ins('!' + p);
   }
-  const st = arrElemStride(bt.elem);
-  c.ins(eo + ' = mul ' + ii + ', ' + st);
+  c.fn.jmp(Lm);
+  c.fn.block(Lx);
   c.ins('!' + ii);
-  const o2 = c.fresh('r');
-  c.ins(o2 + ' = add ' + eo + ', 16');
-  c.ins('!' + eo);
-  const p = c.fresh('r');
-  c.ins(p + ' = ptr_add ' + base.reg + ', ' + o2);
-  c.ins('!' + o2);
-  const v = c.fresh('r');
-  c.ins(v + ' = load ' + p + '+0 as ' + saTyVal(bt.elem));
-  if (bt.elem.k === 'opt') {
-    // (cxxiv-fix, store_present) opt elements carry presence in the slot
-    // (payload +0, present i64 +8); the read rebuilds it.
-    const pr = c.fresh('r');
-    c.ins(pr + ' = load ' + p + '+8 as i64');
-    c.ins('!' + p);
-    return { reg: v, ty: bt.elem, present: pr };
-  }
-  c.ins('!' + p);
-  return { reg: v, ty: bt.elem };
+  const z = undefValue(c, elem);
+  c.ins('store ' + slot + '+0, ' + z.reg + ' as ' + saTyVal(elem));
+  c.ins('!' + z.reg);
+  if (pslot) { c.ins('store ' + pslot + '+0, 0 as i64'); if (z.present) c.ins('!' + z.present); }
+  c.fn.jmp(Lm);
+  c.fn.block(Lm);
+  const out = c.fresh('r'); c.ins(out + ' = load ' + slot + '+0 as ' + saTyVal(elem));
+  if (pslot) { const pr = c.fresh('r'); c.ins(pr + ' = load ' + pslot + '+0 as i64'); return { reg: out, ty: elem.k === 'opt' ? elem : optT(elem), present: pr }; }
+  return { reg: out, ty: elem };
 }
 export function arrIndexWrite(c, base, bt, idx, val) {
   // (pidx-census) see arrIndexRead: an any index is a tagged-pair pointer.
@@ -14323,7 +14378,8 @@ export function evalArgsSpreadTail(c, fnTy, argNodes) {
       arrPushVal(c, arrSlot, genExpr(c, a), arrT(ANY));
       continue;
     }
-    const v = genExpr(c, a.argument);
+    let v = genExpr(c, a.argument);
+    if (v.ty.k === 'opt') { if (v.present) c.ins('!' + v.present); v = { reg: v.reg, ty: v.ty.inner }; }
     if (v.ty.k !== 'arr' && v.ty.k !== 'tup' && v.ty.k !== 'str') throw unsupported('SPREAD_TYPE', 'call spread of ' + v.ty.k);
     if (v.ty.k === 'tup') {
       // spreadIntoFrom's tuple path loads elements as ptr, corrupting
@@ -14391,7 +14447,8 @@ export function evalArgsSpread(c, fnTy, argNodes) {
       if (!q.spread) { qi++; return { node: q.node }; }
       q.touched = true;
       if (!q.slot) {
-        const v = genExpr(c, q.node);
+        let v = genExpr(c, q.node);
+        if (v.ty.k === 'opt') { if (v.present) c.ins('!' + v.present); v = { reg: v.reg, ty: v.ty.inner }; }
         if (v.ty.k !== 'arr' && v.ty.k !== 'tup' && v.ty.k !== 'str') throw unsupported('SPREAD_TYPE', 'call spread of ' + v.ty.k);
         q.slot = c.fresh('s'); c.ins(q.slot + ' = stack_alloc 8');
         c.ins('store ' + q.slot + '+0, ' + v.reg + ' as ptr'); c.ins('!' + v.reg);
@@ -19247,7 +19304,9 @@ export function genArrayLiteral(c, e, hintTy) {
     for (const el of e.elements) {
       if (!el) throw unsupported('SPARSE_ARRAY', 'array hole');
       if (el.type === 'SpreadElement') {
-        const src = genExpr(c, el.argument);
+        let src = genExpr(c, el.argument);
+        // (typed-oob) index reads return opt(elem); spread unwraps.
+        if (src.ty.k === 'opt') { if (src.present) c.ins('!' + src.present); src = { reg: src.reg, ty: src.ty.inner }; }
         if (src.ty.k !== 'arr' && src.ty.k !== 'tup' && src.ty.k !== 'str') throw unsupported('SPREAD_TYPE', 'array spread of ' + src.ty.k);
         spreadInto(c, arrSlot, src, elemTy);
         c.dropV(src);
@@ -20535,7 +20594,11 @@ export function genStmt(c, st) {
       return;
     }
     case 'ForOfStatement': {
-      const iter = genExpr(c, st.right);
+      let iter = genExpr(c, st.right);
+      // (typed-oob) Index reads return opt(elem): for-of over ms[i]
+      // unwraps present; absent payload 0 traps on len load like other
+      // member reads on undefined (JS throws TypeError).
+      if (iter.ty.k === 'opt') { if (iter.present) c.ins('!' + iter.present); iter = { reg: iter.reg, ty: iter.ty.inner }; }
       if (iter.ty.k !== 'arr' && iter.ty.k !== 'tup' && iter.ty.k !== 'str') throw unsupported('FOR_OF', 'for-of over ' + iter.ty.k);
       // strings iterate by byte (the string layer is byte-indexed, 6-5):
       // each element is the 1-byte string at that offset
