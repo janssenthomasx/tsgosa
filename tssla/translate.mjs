@@ -12407,6 +12407,9 @@ export function genExpr(c, e) {
       // uncontained elem changes through coerce too, where the B-caliber
       // containment check rejects them.
       if (v.ty.k === 'arr' && target.k === 'arr' && typeKey(v.ty.elem) !== typeKey(target.elem) && (arrElemCrossesBoxedBoundary(v.ty.elem, target.elem) || !arrElemContained(v.ty.elem, target.elem))) return c.coerce(v, target);
+      // (ptr-slot) opt ptr `as` bare ptr is not a relabel: the absent
+      // kind lives in present, coerce dispatch writes the 0/1 sentinel.
+      if (v.ty.k === 'opt' && isPtrKind(target.k)) return c.coerce(v, target);
       // (ciii-fix, DEF-TSA-AS-DICT-SEGFAULT) An `as` from a plain object to
       // a Record is NOT a relabel: the struct layout is not a dict header,
       // so relabelling hands __ts_dict_get a struct pointer and it
@@ -12514,6 +12517,9 @@ export function genExpr(c, e) {
     }
     case 'TSNonNullExpression': {
       const v = genExpr(c, e.expression);
+      // (ptr-slot) x! on an absent opt ptr keeps the absent kind as
+      // the 0/1 sentinel instead of dropping present onto payload 0.
+      if (v.ty.k === 'opt' && isPtrKind(v.ty.inner.k)) return c.coerce(v, v.ty.inner);
       if (v.ty.k === 'opt') { if (v.present) c.ins('!' + v.present); return { reg: v.reg, ty: v.ty.inner, borrow: v.borrow }; }
       return v;
     }
@@ -13582,14 +13588,26 @@ export function genLogical(c, e) {
       const out = c.fresh('r'); c.ins(out + ' = load ' + slot + '+0 as ' + saTyVal(resTy));
       return { reg: out, ty: resTy };
     }
-    if (l.ty.k === 'str') {
+    if (l.ty.k === 'str' || isPtrKind(l.ty.k)) {
       // (string-slot) absent string slot (0 sentinel) is undefined:
       // ?? falls through to the right operand.
-      const resTy = mergeTypes(STR, typeOfExpr(c, e.right));
+      // (ptr-slot) both ptr sentinels (0 undefined / 1 null) fall through.
+      const resTy = mergeTypes(l.ty.k === 'str' ? STR : l.ty, typeOfExpr(c, e.right));
       const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
       let pslot = null;
       if (resTy.k === 'opt') { pslot = c.fresh('s'); c.ins(pslot + ' = stack_alloc 8'); }
-      const isZero = c.fresh('r'); c.ins(isZero + ' = eq ' + l.reg + ', 0');
+      let isZero;
+      if (isPtrKind(l.ty.k)) {
+        const a = c.fresh('r'); c.ins(a + ' = eq ' + l.reg + ', 0');
+        const b = c.fresh('r'); c.ins(b + ' = eq ' + l.reg + ', 1');
+        const az = c.fresh('r'); c.ins(az + ' = zext ' + a + ' as i64'); c.ins('!' + a);
+        const bz = c.fresh('r'); c.ins(bz + ' = zext ' + b + ' as i64'); c.ins('!' + b);
+        const o = c.fresh('r'); c.ins(o + ' = or ' + az + ', ' + bz);
+        c.ins('!' + az); c.ins('!' + bz);
+        isZero = c.fresh('r'); c.ins(isZero + ' = ne ' + o + ', 0'); c.ins('!' + o);
+      } else {
+        isZero = c.fresh('r'); c.ins(isZero + ' = eq ' + l.reg + ', 0');
+      }
       const Lz = c.newLabel('NSZ'), Lnz = c.newLabel('NSNZ'), Le = c.newLabel('NSE');
       c.fn.br(isZero, Lz, Lnz);
       c.fn.block(Lz);
