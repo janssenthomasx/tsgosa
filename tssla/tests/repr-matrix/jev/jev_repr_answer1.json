@@ -1,0 +1,39 @@
+{
+  "model": "jev-1.14.0",
+  "answers": {
+    "convergence": {
+      "type": "choice",
+      "choice": "table_driven",
+      "confidence": 1.0,
+      "probabilities": {
+        "constants_only": 0.0,
+        "no_import": 0.0,
+        "table_driven": 1.0
+      }
+    },
+    "date_repr": {
+      "type": "choice",
+      "choice": "register_only",
+      "confidence": 0.5,
+      "probabilities": {
+        "absent_only": 0.03,
+        "nan_payloads": 0.3,
+        "register_only": 0.67
+      }
+    },
+    "scalar_null": {
+      "type": "choice",
+      "choice": "second_sentinel",
+      "confidence": 0.83,
+      "probabilities": {
+        "present_word": 0.0,
+        "register_only": 0.11,
+        "second_sentinel": 0.89
+      }
+    }
+  },
+  "usage": {
+    "input_tokens": 1092,
+    "output_tokens": 133
+  }
+}
