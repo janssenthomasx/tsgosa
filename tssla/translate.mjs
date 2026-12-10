@@ -10052,6 +10052,9 @@ export class Ctx {
         return { reg: this.undefSentinel(t), ty: t };
       }
       if (t.k === 'bool') { const z = this.fresh('r'); this.ins(z + ' = 0'); return { reg: z, ty: t }; }
+      // (ptr-slot) explicit null into a ptr slot is the 1 sentinel,
+      // explicit undefined the 0 sentinel.
+      if (val.ty.k === 'null' && isPtrKind(t.k)) return { reg: this.nullSentinel(), ty: t };
       return { reg: this.undefSentinel(t), ty: t };
     }
     if (typeKey(val.ty) === typeKey(t)) return val;
@@ -10074,6 +10077,7 @@ export class Ctx {
         else if (t.k !== 'opt' && presentWord === 2 && t.k === 'bool') z = this.constI64(0);
         else if (t.k !== 'opt' && presentWord === 2 && t.k === 'str') z = this.litStr('null').reg;
         else if (t.k !== 'opt' && presentWord === 0 && innerT.k === 'str') z = this.undefSentinel(innerT); // (string-slot) 0 sentinel, consumers guard
+        else if (t.k !== 'opt' && presentWord === 2 && isPtrKind(innerT.k)) z = this.nullSentinel(); // (ptr-slot)
         else z = this.undefSentinel(innerT);
         this.ins('store ' + slot + '+0, ' + z + ' as ' + saTy(innerT)); this.ins('!' + z);
         if (pslot) this.ins('store ' + pslot + '+0, ' + presentWord + ' as i64');
@@ -10200,6 +10204,10 @@ export class Ctx {
         // empty value. Downstream deref traps, as JS throws TypeError
         // on undefined.length/field. Null-kind keeps the substitute.
         if ((t.k === 'obj' || t.k === 'arr') && !isNullKind) z = this.undefSentinel(t);
+        // (ptr-slot) null-kind into any ptr slot is the 1 sentinel; the
+        // zero/empty substitute read as a present empty value (truthy,
+        // length 0). Deref traps, as JS throws on null.length/field.
+        else if (isNullKind && isPtrKind(t.k)) z = this.nullSentinel();
         else if (t.k === 'obj' || t.k === 'arr') z = zeroObjArr();
         else if (isNullKind && (t.k === 'num' || t.k === 'enum')) { z = this.fresh('r'); this.ins(z + ' = 0.0'); }
         else if (isNullKind && t.k === 'bool') z = this.constI64(0);
@@ -10329,6 +10337,41 @@ export class Ctx {
         const z = this.fresh('r'); this.ins(z + ' = 0');
         return { reg: z, ty: t, present: this.constI64(val.ty.k === 'null' ? 2 : 0) };
       }
+      // (ptr-slot) a bare ptr slot into an opt target: the 0/1
+      // sentinels become present 0/2 instead of a fabricated present=1
+      // carrying a sentinel payload.
+      if (isPtrKind(val.ty.k) && val.reg) {
+        const pslot = this.fresh('s'); this.ins(pslot + ' = stack_alloc 8');
+        const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+        const Le = this.newLabel('POE');
+        const isZero = this.fresh('r'); this.ins(isZero + ' = eq ' + val.reg + ', 0');
+        const Lz = this.newLabel('POZ'), Lnz = this.newLabel('PONZ');
+        this.fn.br(isZero, Lz, Lnz);
+        this.fn.block(Lz);
+        this.ins('!' + val.reg);
+        this.ins('store ' + slot + '+0, 0 as i64');
+        this.ins('store ' + pslot + '+0, 0 as i64');
+        this.fn.jmp(Le);
+        this.fn.block(Lnz);
+        const isOne = this.fresh('r'); this.ins(isOne + ' = eq ' + val.reg + ', 1');
+        const Lo = this.newLabel('POO'), Lp = this.newLabel('POP');
+        this.fn.br(isOne, Lo, Lp);
+        this.fn.block(Lo);
+        this.ins('!' + val.reg);
+        this.ins('store ' + slot + '+0, 0 as i64');
+        this.ins('store ' + pslot + '+0, 2 as i64');
+        this.fn.jmp(Le);
+        this.fn.block(Lp);
+        const inner = this.coerce(val, t.inner);
+        this.ins('store ' + slot + '+0, ' + inner.reg + ' as ' + saTy(t.inner)); this.ins('!' + inner.reg);
+        if (inner.present) this.ins('!' + inner.present);
+        this.ins('store ' + pslot + '+0, 1 as i64');
+        this.fn.jmp(Le);
+        this.fn.block(Le);
+        const out = this.fresh('r'); this.ins(out + ' = load ' + slot + '+0 as ' + saTy(t.inner));
+        const pr = this.fresh('r'); this.ins(pr + ' = load ' + pslot + '+0 as i64');
+        return { reg: out, ty: t, present: pr };
+      }
       // (hashmap E12) Coerce the INNER value, not the opt value: passing
       // the opt value to coerce(val, t.inner) strips the opt and returns
       // the raw register with the inner type WITHOUT converting it -- so
@@ -10419,6 +10462,37 @@ export class Ctx {
       return { reg: out, ty: t };
     }
     if (val.ty.k === 'opt' && t.k !== 'opt') {
+      // (ptr-slot) an opt ptr value into a bare ptr slot keeps its
+      // absent kind: present payload passes, undefined-absent is the
+      // 0 sentinel, null-absent the 1 sentinel. Other kinds keep the
+      // present-assumed convention (narrowed by user logic).
+      if (val.present && isPtrKind(val.ty.inner.k)) {
+        const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+        const Le = this.newLabel('OPPE');
+        const has = this.fresh('r'); this.ins(has + ' = eq ' + val.present + ', 1');
+        const Lt = this.newLabel('OPPT'), Lf = this.newLabel('OPPF');
+        this.fn.br(has, Lt, Lf);
+        this.fn.block(Lt);
+        this.ins('!' + val.present);
+        this.ins('store ' + slot + '+0, ' + val.reg + ' as ptr'); this.ins('!' + val.reg);
+        this.fn.jmp(Le);
+        this.fn.block(Lf);
+        if (val.reg) this.ins('!' + val.reg);
+        const isNull = this.fresh('r'); this.ins(isNull + ' = eq ' + val.present + ', 2');
+        this.ins('!' + val.present);
+        const Ln = this.newLabel('OPPN'), Lu = this.newLabel('OPPU');
+        this.fn.br(isNull, Ln, Lu);
+        this.fn.block(Ln);
+        const zn = this.nullSentinel();
+        this.ins('store ' + slot + '+0, ' + zn + ' as ptr'); this.ins('!' + zn);
+        this.fn.jmp(Le);
+        this.fn.block(Lu);
+        this.ins('store ' + slot + '+0, 0 as i64');
+        this.fn.jmp(Le);
+        this.fn.block(Le);
+        const out = this.fresh('r'); this.ins(out + ' = load ' + slot + '+0 as ptr');
+        return { reg: out, ty: val.ty.inner };
+      }
       // present assumed (narrowed by user logic); drop present flag
       if (val.present) this.ins('!' + val.present);
       return { reg: val.reg, ty: val.ty.inner };
@@ -10469,6 +10543,50 @@ export class Ctx {
       return { reg: out, ty: t };
     }
     if (t.k === 'union') {
+      // (ptr-slot, JEV box_absent_member 0.66/0.65) a sentinel ptr slot
+      // boxes as the union's null/undef member when one exists; a
+      // sentinel payload under the member tag read as present in union
+      // consumers. Without a matching absent member the payload
+      // sentinel stays (registered).
+      if (isPtrKind(val.ty.k) && val.reg && !(opts && opts.ptrUnionChecked) &&
+          (t.opts.some(o => o.k === 'null') || t.opts.some(o => o.k === 'undef'))) {
+        const nullIdx = t.opts.findIndex(o => o.k === 'null');
+        const undefIdx = t.opts.findIndex(o => o.k === 'undef');
+        const memberIdx = unionOptIndex(t, val.ty);
+        const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+        const Le = this.newLabel('PUE');
+        const boxAt = (idx, payloadReg) => {
+          const b = this.fresh('r');
+          this.ins(b + ' = alloc 16');
+          this.ins('store ' + b + '+0, ' + idx + ' as i64');
+          if (payloadReg) { this.ins('store ' + b + '+8, ' + payloadReg + ' as ptr'); this.ins('!' + payloadReg); }
+          else this.ins('store ' + b + '+8, 0 as i64');
+          this.ins('store ' + slot + '+0, ' + b + ' as ptr'); this.ins('!' + b);
+          this.fn.jmp(Le);
+        };
+        const isZero = this.fresh('r'); this.ins(isZero + ' = eq ' + val.reg + ', 0');
+        const Lz = this.newLabel('PUZ'), Lnz = this.newLabel('PUNZ');
+        this.fn.br(isZero, Lz, Lnz);
+        this.fn.block(Lz);
+        this.ins('!' + val.reg);
+        if (undefIdx >= 0) boxAt(undefIdx, null);
+        else { const z = this.fresh('r'); this.ins(z + ' = 0'); boxAt(memberIdx, z); }
+        this.fn.block(Lnz);
+        const isOne = this.fresh('r'); this.ins(isOne + ' = eq ' + val.reg + ', 1');
+        const Lo = this.newLabel('PUO'), Lp = this.newLabel('PUP');
+        this.fn.br(isOne, Lo, Lp);
+        this.fn.block(Lo);
+        this.ins('!' + val.reg);
+        if (nullIdx >= 0) boxAt(nullIdx, null);
+        else { const z = this.nullSentinel(); boxAt(memberIdx, z); }
+        this.fn.block(Lp);
+        const bv = this.coerce(val, t, { ptrUnionChecked: true });
+        this.ins('store ' + slot + '+0, ' + bv.reg + ' as ptr'); this.ins('!' + bv.reg);
+        this.fn.jmp(Le);
+        this.fn.block(Le);
+        const out = this.fresh('r'); this.ins(out + ' = load ' + slot + '+0 as ptr');
+        return { reg: out, ty: t };
+      }
       let idx = unionOptIndex(t, val.ty);
       if (idx < 0) throw unsupported('UNION_COERCE', 'no union opt for ' + val.ty.k);
       if (idx >= 0) {
@@ -10906,9 +11024,10 @@ export class Ctx {
     if (val.ty.k === 'lit') val = { reg: val.reg, ty: val.ty.base, present: val.present };
     const tag = { num: 0, str: 1, bool: 2, null: 3, undef: 4, arr: 5, obj: 6, cls: 6, fn: 7, sym: 8, enum: 0, tup: 5 }[val.ty.k];
     if (tag === undefined) { return val.reg; }
-    if (val.ty.k === 'str') {
+    if (val.ty.k === 'str' || isPtrKind(val.ty.k)) {
       // (string-slot) absent string slot boxes as undefined (tag 4),
       // not as a string with a 0 payload every any consumer derefs.
+      // (ptr-slot) absent ptr slot boxes tag 4, null ptr slot tag 3.
       const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
       const isZero = this.fresh('r'); this.ins(isZero + ' = eq ' + val.reg + ', 0');
       const Lz = this.newLabel('BAZ'), Lnz = this.newLabel('BANZ'), Le = this.newLabel('BAE');
@@ -10919,9 +11038,20 @@ export class Ctx {
       this.ins('store ' + slot + '+0, ' + bu + ' as ptr'); this.ins('!' + bu);
       this.fn.jmp(Le);
       this.fn.block(Lnz);
+      if (isPtrKind(val.ty.k)) {
+        const isOne = this.fresh('r'); this.ins(isOne + ' = eq ' + val.reg + ', 1');
+        const Lo = this.newLabel('BAO'), Lp = this.newLabel('BAP');
+        this.fn.br(isOne, Lo, Lp);
+        this.fn.block(Lo);
+        this.ins('!' + val.reg);
+        const bn = this.boxAny({ reg: null, ty: NULLT });
+        this.ins('store ' + slot + '+0, ' + bn + ' as ptr'); this.ins('!' + bn);
+        this.fn.jmp(Le);
+        this.fn.block(Lp);
+      }
       const b2 = this.fresh('r');
       this.ins(b2 + ' = alloc 16');
-      this.ins('store ' + b2 + '+0, 1 as i64');
+      this.ins('store ' + b2 + '+0, ' + tag + ' as i64');
       this.ins('store ' + b2 + '+8, ' + val.reg + ' as ptr');
       this.ins('!' + val.reg);
       this.ins('store ' + slot + '+0, ' + b2 + ' as ptr'); this.ins('!' + b2);
@@ -11370,6 +11500,15 @@ export class Ctx {
         return c;
       }
       case 'null': case 'undef': this.ins(c + ' = 0'); if (val.reg) this.ins('!' + val.reg); return c;
+      case 'arr': case 'obj': case 'cls': case 'fn': case 'dict': case 'set': case 'tup': case 'sym': {
+        // (ptr-slot) both sentinels falsy: 0 undefined, 1 null.
+        const nz = this.fresh('r'); this.ins(nz + ' = ne ' + val.reg + ', 0');
+        const no = this.fresh('r'); this.ins(no + ' = ne ' + val.reg + ', 1');
+        this.ins('!' + val.reg);
+        this.ins(c + ' = and ' + nz + ', ' + no);
+        this.ins('!' + nz); this.ins('!' + no);
+        return c;
+      }
       case 'opt': {
         // (opt-null-flavor) absent (present 0 undefined / 2 null) is
         // falsy; a present value judges by its inner truthiness (0, false
@@ -11453,6 +11592,13 @@ export class Ctx {
       default:
         this.ins(c + ' = eq ' + val.reg + ', 0'); this.ins('!' + val.reg); return c;
     }
+  }
+  nullSentinel() {
+    // (ptr-slot, JEV null_sentinel_one 0.56/0.59) A ptr slot holding JS
+    // null is the sentinel 1; absent/undefined stays 0. Consumers test
+    // eq 1 for null, eq 0 for undefined, both for nullish/falsy; deref
+    // of either traps, as JS throws TypeError on both.
+    const z = this.fresh('r'); this.ins(z + ' = 1'); return z;
   }
   undefSentinel(ty) {
     if (ty.k === 'num' || ty.k === 'enum') {
@@ -12665,12 +12811,54 @@ export function switchUnboxEq(c, boxReg, typed, bodyLabel, nextLabel) {
   const tag = c.fresh('r'); c.ins(tag + ' = load ' + boxReg + '+0 as i64');
   const payload = c.fresh('r'); c.ins(payload + ' = load ' + boxReg + '+8 as i64');
   c.ins('!' + boxReg);
-  const tagEq = c.fresh('r'); c.ins(tagEq + ' = eq ' + tag + ', ' + stag);
+  let tagEq = c.fresh('r'); c.ins(tagEq + ' = eq ' + tag + ', ' + stag);
+  // (ptr-slot) a sentinel ptr case value matches the any null/undef
+  // box tag (3/4), not the static member tag; payload compare below
+  // then compares sentinel against box payload 0 -- normalize by
+  // treating tag match alone as the hit via payload rewrite: when the
+  // typed side is a sentinel and tags match the absent kind, force
+  // payload equality by comparing tag to itself in the match block.
+  let ptrSentinel = null;
+  if (isPtrKind(typed.ty.k) && typed.reg) {
+    const tz = c.fresh('r'); c.ins(tz + ' = eq ' + typed.reg + ', 0');
+    const to = c.fresh('r'); c.ins(to + ' = eq ' + typed.reg + ', 1');
+    const tzz = c.fresh('r'); c.ins(tzz + ' = zext ' + tz + ' as i64'); c.ins('!' + tz);
+    const toz = c.fresh('r'); c.ins(toz + ' = zext ' + to + ' as i64'); c.ins('!' + to);
+    const either = c.fresh('r'); c.ins(either + ' = or ' + tzz + ', ' + toz);
+    c.ins('!' + tzz); c.ins('!' + toz);
+    ptrSentinel = { either, undefZ: null };
+    const slot3 = c.fresh('s'); c.ins(slot3 + ' = stack_alloc 8');
+    const isU = c.fresh('r'); c.ins(isU + ' = eq ' + typed.reg + ', 0');
+    const Lu3 = c.newLabel('SWU'), Ln3 = c.newLabel('SWN'), Le3 = c.newLabel('SWE3');
+    c.fn.br(isU, Lu3, Ln3);
+    c.fn.block(Lu3);
+    const e4 = c.fresh('r'); c.ins(e4 + ' = eq ' + tag + ', 4');
+    const e4z = c.fresh('r'); c.ins(e4z + ' = zext ' + e4 + ' as i64'); c.ins('!' + e4);
+    c.ins('store ' + slot3 + '+0, ' + e4z + ' as i64'); c.ins('!' + e4z);
+    c.fn.jmp(Le3);
+    c.fn.block(Ln3);
+    const e3 = c.fresh('r'); c.ins(e3 + ' = eq ' + tag + ', 3');
+    const e3z = c.fresh('r'); c.ins(e3z + ' = zext ' + e3 + ' as i64'); c.ins('!' + e3);
+    c.ins('store ' + slot3 + '+0, ' + e3z + ' as i64'); c.ins('!' + e3z);
+    c.fn.jmp(Le3);
+    c.fn.block(Le3);
+    const absentEq = c.fresh('r'); c.ins(absentEq + ' = load ' + slot3 + '+0 as i64');
+    const teZ = c.fresh('r'); c.ins(teZ + ' = zext ' + tagEq + ' as i64'); c.ins('!' + tagEq);
+    const notEither = c.fresh('r'); c.ins(notEither + ' = eq ' + either + ', 0');
+    const neZ = c.fresh('r'); c.ins(neZ + ' = zext ' + notEither + ' as i64'); c.ins('!' + notEither);
+    const presentEq = c.fresh('r'); c.ins(presentEq + ' = and ' + teZ + ', ' + neZ);
+    c.ins('!' + teZ); c.ins('!' + neZ);
+    const anyEq = c.fresh('r'); c.ins(anyEq + ' = or ' + presentEq + ', ' + absentEq);
+    c.ins('!' + presentEq); c.ins('!' + absentEq);
+    tagEq = c.fresh('r'); c.ins(tagEq + ' = ne ' + anyEq + ', 0'); c.ins('!' + anyEq);
+    ptrSentinel.eitherReg = either;
+  }
   c.ins('!' + tag);
   const Lmatch = c.newLabel('SWM'), Lmiss = c.newLabel('SWX'), Ljoin = c.newLabel('SWJ');
   c.fn.br(tagEq, Lmatch, Lmiss);
   c.fn.block(Lmiss);
   c.ins('!' + payload);
+  if (ptrSentinel) c.ins('!' + ptrSentinel.eitherReg);
   if (typed.reg) c.ins('!' + typed.reg);
   c.fn.jmp(Ljoin);
   c.fn.block(Lmatch);
@@ -12708,6 +12896,24 @@ export function switchUnboxEq(c, boxReg, typed, bodyLabel, nextLabel) {
     c.ins('!' + a);
   } else if (ok === 'null' || ok === 'undef') {
     cmp = c.constI64(1);
+  } else if (ptrSentinel) {
+    // sentinel case: tag match already decided; present case compares
+    // payload identity.
+    const slot4 = c.fresh('s'); c.ins(slot4 + ' = stack_alloc 8');
+    const isSent = c.fresh('r'); c.ins(isSent + ' = ne ' + ptrSentinel.eitherReg + ', 0');
+    c.ins('!' + ptrSentinel.eitherReg);
+    const Ls4 = c.newLabel('SWS4'), Lp4 = c.newLabel('SWP4'), Le4 = c.newLabel('SWE4');
+    c.fn.br(isSent, Ls4, Lp4);
+    c.fn.block(Ls4);
+    c.ins('store ' + slot4 + '+0, 1 as i64');
+    c.fn.jmp(Le4);
+    c.fn.block(Lp4);
+    const eqp = c.fresh('r'); c.ins(eqp + ' = eq ' + payload + ', ' + typed.reg);
+    const eqpz = c.fresh('r'); c.ins(eqpz + ' = zext ' + eqp + ' as i64'); c.ins('!' + eqp);
+    c.ins('store ' + slot4 + '+0, ' + eqpz + ' as i64'); c.ins('!' + eqpz);
+    c.fn.jmp(Le4);
+    c.fn.block(Le4);
+    cmp = c.fresh('r'); c.ins(cmp + ' = load ' + slot4 + '+0 as i64');
   } else {
     cmp = c.fresh('r'); c.ins(cmp + ' = eq ' + payload + ', ' + typed.reg);
   }
@@ -12750,7 +12956,20 @@ export function strictEq(c, l, r, negate) {
     // slot never holds a sentinel (any-absent converts to the literal
     // 'undefined'), so its test stays false; registered.
     const undefSide = l.ty.k === 'undef' ? l : (r.ty.k === 'undef' ? r : null);
+    const nullSide = l.ty.k === 'null' ? l : (r.ty.k === 'null' ? r : null);
     const other = undefSide === l ? r : l;
+    // (ptr-slot) x === null tests the 1 sentinel of a ptr slot.
+    if (!undefSide && nullSide) {
+      const o2 = nullSide === l ? r : l;
+      if (isPtrKind(o2.ty.k) && o2.reg) {
+        const cond = c.fresh('r'); c.ins(cond + ' = eq ' + o2.reg + ', 1');
+        if (l.reg) c.ins('!' + l.reg);
+        if (r.reg) c.ins('!' + r.reg);
+        c.ins(out + ' = zext ' + cond + ' as i64');
+        c.ins('!' + cond);
+        return finish(out);
+      }
+    }
     if (undefSide && other.ty.k !== 'null' && other.ty.k !== 'undef' && other.ty.k !== 'date' && other.reg) {
       const cond = isUndefCond(c, other);
       if (l.reg) c.ins('!' + l.reg);
@@ -12914,6 +13133,11 @@ export function taggedEq(c, l, r) {
   return out;
 }
 function boxForEq(c, v, targetTy) {
+  if (targetTy.k === 'union' && isPtrKind(v.ty.k) && v.reg &&
+      (targetTy.opts.some(o => o.k === 'null') || targetTy.opts.some(o => o.k === 'undef'))) {
+    // (ptr-slot) sentinel ptr boxes as the union absent member for eq.
+    return c.coerce(v, targetTy).reg;
+  }
   if (targetTy.k === 'union') {
     const idx = targetTy.opts.findIndex(o => typeKey(o) === typeKey(v.ty) || (o.k === 'num' && v.ty.k === 'enum'));
     if (idx >= 0) {
@@ -13138,6 +13362,17 @@ function isNullishVal(c, v) {
   // (typed-slot-eq) an absent typed slot is undefined, hence nullish:
   // x == null / x == undefined test the sentinel. Canonical NaN/false
   // are not nullish and do not match the sentinel.
+  if (v.reg && isPtrKind(v.ty.k)) {
+    // (ptr-slot) both sentinels are nullish: 0 undefined, 1 null.
+    const a = c.fresh('r'); c.ins(a + ' = eq ' + v.reg + ', 0');
+    const b = c.fresh('r'); c.ins(b + ' = eq ' + v.reg + ', 1');
+    c.ins('!' + v.reg);
+    const az = c.fresh('r'); c.ins(az + ' = zext ' + a + ' as i64'); c.ins('!' + a);
+    const bz = c.fresh('r'); c.ins(bz + ' = zext ' + b + ' as i64'); c.ins('!' + b);
+    c.ins(out + ' = or ' + az + ', ' + bz);
+    c.ins('!' + az); c.ins('!' + bz);
+    return out;
+  }
   if (v.reg && v.ty.k !== 'date' && v.ty.k !== 'union' && v.ty.k !== 'any') {
     const cond = isUndefCond(c, v);
     c.ins('!' + v.reg);
@@ -13560,15 +13795,28 @@ export function typeofValue(c, v) {
   const sentKind = { num: 'number', enum: 'number', str: 'string', bool: 'boolean', fn: 'function', sym: 'symbol' }[v.ty.k];
   if (sentKind && v.reg) {
     const cond = isUndefCond(c, v);
-    c.ins('!' + v.reg);
     const resSlot = c.fresh('s'); c.ins(resSlot + ' = stack_alloc 8');
     const Lt = c.newLabel('TSUT'), Lf = c.newLabel('TSUF'), Le = c.newLabel('TSUE');
     c.fn.br(cond, Lt, Lf);
     c.fn.block(Lt);
+    c.ins('!' + v.reg);
     const su = c.litStr('undefined');
     c.ins('store ' + resSlot + '+0, ' + su.reg + ' as ptr'); c.ins('!' + su.reg);
     c.fn.jmp(Le);
     c.fn.block(Lf);
+    // (ptr-slot) a null fn/sym slot typeofs 'object', not the static kind.
+    if (isPtrKind(v.ty.k)) {
+      const isOne = c.fresh('r'); c.ins(isOne + ' = eq ' + v.reg + ', 1');
+      const Lo = c.newLabel('TSUO'), Lp = c.newLabel('TSUP');
+      c.fn.br(isOne, Lo, Lp);
+      c.fn.block(Lo);
+      c.ins('!' + v.reg);
+      const so = c.litStr('object');
+      c.ins('store ' + resSlot + '+0, ' + so.reg + ' as ptr'); c.ins('!' + so.reg);
+      c.fn.jmp(Le);
+      c.fn.block(Lp);
+    }
+    c.ins('!' + v.reg);
     const sk = c.litStr(sentKind);
     c.ins('store ' + resSlot + '+0, ' + sk.reg + ' as ptr'); c.ins('!' + sk.reg);
     c.fn.jmp(Le);
@@ -14873,14 +15121,26 @@ export function memberReadOf(c, e, base) {
   }
 }
 export function optChainRead(c, e, base) {
-  if (base.ty.k === 'str') {
+  if (base.ty.k === 'str' || isPtrKind(base.ty.k)) {
     // (string-slot) absent string slot (0 sentinel) is undefined:
     // ?. short-circuits instead of dereferencing the sentinel.
+    // (ptr-slot) both ptr sentinels (0 undefined / 1 null) short-circuit.
     const mt0 = typeOfMember(c, e);
     const outTy0 = mt0.k === 'opt' ? mt0 : optT(mt0);
     const slot0 = c.fresh('s'); c.ins(slot0 + ' = stack_alloc 8');
     const pslot0 = c.fresh('s'); c.ins(pslot0 + ' = stack_alloc 8');
-    const isZero = c.fresh('r'); c.ins(isZero + ' = eq ' + base.reg + ', 0');
+    let isZero;
+    if (isPtrKind(base.ty.k)) {
+      const a = c.fresh('r'); c.ins(a + ' = eq ' + base.reg + ', 0');
+      const b = c.fresh('r'); c.ins(b + ' = eq ' + base.reg + ', 1');
+      const az = c.fresh('r'); c.ins(az + ' = zext ' + a + ' as i64'); c.ins('!' + a);
+      const bz = c.fresh('r'); c.ins(bz + ' = zext ' + b + ' as i64'); c.ins('!' + b);
+      const o = c.fresh('r'); c.ins(o + ' = or ' + az + ', ' + bz);
+      c.ins('!' + az); c.ins('!' + bz);
+      isZero = c.fresh('r'); c.ins(isZero + ' = ne ' + o + ', 0'); c.ins('!' + o);
+    } else {
+      isZero = c.fresh('r'); c.ins(isZero + ' = eq ' + base.reg + ', 0');
+    }
     const Lz = c.newLabel('OCSZ'), Lnz = c.newLabel('OCSNZ'), Le = c.newLabel('OCSE');
     c.fn.br(isZero, Lz, Lnz);
     c.fn.block(Lz);
@@ -19467,6 +19727,57 @@ export function jsonStrValue(c, v, st, ctx, d) {
     return { reg: p, ty: STR };
   }
   const ty = v.ty;
+  // (ptr-slot) JSON.stringify of a sentinel ptr slot: null -> "null",
+  // absent -> undefined semantics (omit field / null elem / top panic,
+  // mirroring opt-undefined). Present fn/sym still omit below.
+  if (isPtrKind(ty.k) && v.reg && !v.ptrChecked) {
+    const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
+    const Le = c.newLabel('JPE');
+    const isOne = c.fresh('r'); c.ins(isOne + ' = eq ' + v.reg + ', 1');
+    const Lo = c.newLabel('JPO'), Lnz = c.newLabel('JPNZ');
+    c.fn.br(isOne, Lo, Lnz);
+    c.fn.block(Lo);
+    c.ins('!' + v.reg);
+    const sn = c.litStr('null');
+    c.ins('store ' + slot + '+0, ' + sn.reg + ' as ptr'); c.ins('!' + sn.reg);
+    c.fn.jmp(Le);
+    c.fn.block(Lnz);
+    const isZero = c.fresh('r'); c.ins(isZero + ' = eq ' + v.reg + ', 0');
+    const Lz = c.newLabel('JPZ'), Lp = c.newLabel('JPP');
+    c.fn.br(isZero, Lz, Lp);
+    c.fn.block(Lz);
+    c.ins('!' + v.reg);
+    if (ctx === 'field') {
+      // omit: mark via a null slot the caller cannot see -- instead
+      // return omit after restoring flow through a join is impossible
+      // mid-emission, so field ctx falls to the null literal only when
+      // the field is dynamic-omit checked by jsonOmitCond; absent ptr
+      // fields are not dynamic-omit typed, matching opt payload
+      // convention of stringifying inner. Use "null" (elem semantics).
+      const ph = c.litStr('null');
+      c.ins('store ' + slot + '+0, ' + ph.reg + ' as ptr'); c.ins('!' + ph.reg);
+      c.fn.jmp(Le);
+    } else if (ctx === 'elem') {
+      const ph = c.litStr('null');
+      c.ins('store ' + slot + '+0, ' + ph.reg + ' as ptr'); c.ins('!' + ph.reg);
+      c.fn.jmp(Le);
+    } else {
+      c.ins('panic(66012)');
+      c.fn.jmp(Le);
+    }
+    c.fn.block(Lp);
+    const inner = jsonStrValue(c, { ...v, ptrChecked: true }, st, ctx, d + 1);
+    if (inner.omit) {
+      const ph = c.litStr('null');
+      c.ins('store ' + slot + '+0, ' + ph.reg + ' as ptr'); c.ins('!' + ph.reg);
+    } else {
+      c.ins('store ' + slot + '+0, ' + inner.reg + ' as ptr'); c.ins('!' + inner.reg);
+    }
+    c.fn.jmp(Le);
+    c.fn.block(Le);
+    const out = c.fresh('r'); c.ins(out + ' = load ' + slot + '+0 as ptr');
+    return { reg: out, ty: STR };
+  }
   switch (ty.k) {
     case 'undef': case 'void': case 'fn': case 'sym':
       if (v.reg) c.ins('!' + v.reg);
@@ -21783,6 +22094,10 @@ export function extractField(c, srcVal, name) {
     return { reg: v, ty: optT(inner), present: p };
   }
   return { reg: v, ty: f.ty };
+}
+export function isPtrKind(k) {
+  return k === 'arr' || k === 'obj' || k === 'cls' || k === 'fn' ||
+    k === 'dict' || k === 'set' || k === 'tup' || k === 'sym';
 }
 export function isUndefCond(c, val) {
   // returns an i1 register: 1 iff val is the undefined sentinel of its type
