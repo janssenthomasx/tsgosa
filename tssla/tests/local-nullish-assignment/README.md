@@ -9,8 +9,9 @@ once only when needed. A throwing RHS does not store a new value.
 
 This profile requires a normal mutable local slot with a proven representation.
 It does not add property or index assignments, module/global storage, var,
-captured bindings, narrowed shadow slots, const, or the other logical
-assignment operators. A let without an initializer is covered when its
+captured bindings, narrowed shadow slots, or const. The same bounded scope
+also supports [truthy logical assignments](../local-truthy-assignments/README.md).
+A let without an initializer is covered when its
 optional slot can represent the initial undefined. An RHS must use the
 matching scalar carrier. No shared ABI, runtime, or array/object layout has
 changed. This does not change ordinary nullish coalescing.

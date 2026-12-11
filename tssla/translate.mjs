@@ -14857,24 +14857,24 @@ function nestedCallableNames(node) {
   }
   return names;
 }
-function genLocalNullishAssign(c, e) {
+function genLocalLogicalAssign(c, e) {
+  const op = e.operator;
   const info = isId(e.left) ? c.lookup(e.left.name) : null;
   if (!c.scalarAssignmentEntry || !info?.mutableScalarLocal || info.rtKey || info.cell || info.narrowOrig) {
-    throw unsupported('LOGICAL_ASSIGN_TARGET', '??= requires an ordinary mutable local scalar binding');
+    throw unsupported('LOGICAL_ASSIGN_TARGET', op + ' requires an ordinary mutable local scalar binding');
   }
   c.scalarAssignmentNestedNames ||= nestedCallableNames(c.scalarAssignmentEntry);
   if (c.scalarAssignmentNestedNames.has(e.left.name)) {
-    throw unsupported('LOGICAL_ASSIGN_TARGET', '??= on a binding used by a nested callable');
+    throw unsupported('LOGICAL_ASSIGN_TARGET', op + ' on a binding used by a nested callable');
   }
   const ty = info.ty;
   const inner = ty.k === 'opt' ? ty.inner : ty;
   if (!['num', 'bool', 'str'].includes(inner.k)) {
-    throw unsupported('LOGICAL_ASSIGN_TARGET', '??= requires a number, boolean, or string slot');
+    throw unsupported('LOGICAL_ASSIGN_TARGET', op + ' requires a number, boolean, or string slot');
   }
 
   // Read the reference once. Separate predecessor blocks keep SA's branch
-  // condition lifetimes local. An absent option need not have a payload
-  // worth inspecting; a present/raw slot can still carry a sentinel.
+  // condition lifetimes local and leave a common lazy RHS path.
   const old = c.loadVar(info);
   const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
   const pslot = ty.k === 'opt' ? c.fresh('s') : null;
@@ -14887,21 +14887,34 @@ function genLocalNullishAssign(c, e) {
     c.dropV(v);
     c.fn.jmp(Lend);
   };
-  if (old.present) {
-    const has = c.fresh('r'); c.ins(has + ' = eq ' + old.present + ', 1');
-    c.ins('!' + old.present); delete old.present;
-    const Lraw = c.newLabel('NARAW'), Labs = c.newLabel('NAOPTABS');
-    c.fn.br(has, Lraw, Labs);
+  if (op === '??=') {
+    // An absent option need not have a payload worth inspecting. A
+    // present/raw slot can still carry a sentinel.
+    if (old.present) {
+      const has = c.fresh('r'); c.ins(has + ' = eq ' + old.present + ', 1');
+      c.ins('!' + old.present); delete old.present;
+      const Lraw = c.newLabel('NARAW'), Labs = c.newLabel('NAOPTABS');
+      c.fn.br(has, Lraw, Labs);
+      c.fn.block(Labs); missing();
+      c.fn.block(Lraw);
+    }
+    const raw = { reg: old.reg, ty: inner };
+    const u = absentCond(c, raw, 'undefined'), n = absentCond(c, raw, 'null');
+    const no = c.fresh('r'); c.ins(no + ' = or ' + u + ', ' + n);
+    c.ins('!' + u); c.ins('!' + n);
+    const Labs = c.newLabel('NARAWABS');
+    c.fn.br(no, Labs, Lkeep);
     c.fn.block(Labs); missing();
-    c.fn.block(Lraw);
+  } else {
+    // Truthiness consumes its operand, so give it a copy. The result of
+    // skipping the RHS is the original value, including signed zero and
+    // the distinct null and undefined presence states, not a boolean.
+    const yes = c.truthy(dupValue(c, old));
+    const Ltake = c.newLabel('NATAKE');
+    if (op === '&&=') c.fn.br(yes, Ltake, Lkeep);
+    else c.fn.br(yes, Lkeep, Ltake);
+    c.fn.block(Ltake); missing();
   }
-  const raw = { reg: old.reg, ty: inner };
-  const u = absentCond(c, raw, 'undefined'), n = absentCond(c, raw, 'null');
-  const no = c.fresh('r'); c.ins(no + ' = or ' + u + ', ' + n);
-  c.ins('!' + u); c.ins('!' + n);
-  const Labs = c.newLabel('NARAWABS');
-  c.fn.br(no, Labs, Lkeep);
-  c.fn.block(Labs); missing();
   c.fn.block(Lkeep); save(old);
   c.fn.block(Lrhs);
   const v = genExpr(c, e.right);
@@ -14909,7 +14922,7 @@ function genLocalNullishAssign(c, e) {
   const nullish = own.k === 'null' || own.k === 'undef';
   if ((nullish && ty.k !== 'opt') || (!nullish && scalarKind(own) !== inner.k)
       || (v.ty.k === 'opt' && ty.k !== 'opt')) {
-    throw unsupported('LOGICAL_ASSIGN_VALUE', '??= value does not fit the declared scalar binding');
+    throw unsupported('LOGICAL_ASSIGN_VALUE', op + ' value does not fit the declared scalar binding');
   }
   excRouteIfThrown(c, v);
   const next = c.coerce(v, ty);
@@ -14922,7 +14935,7 @@ function genLocalNullishAssign(c, e) {
   return out;
 }
 export function genAssign(c, e) {
-  if (e.operator === '??=') return genLocalNullishAssign(c, e);
+  if (e.operator === '??=' || e.operator === '&&=' || e.operator === '||=') return genLocalLogicalAssign(c, e);
   if ((e.left.type === 'ArrayPattern' || e.left.type === 'ObjectPattern') && e.operator === '=') {
     const srcTy = typeOfExpr(c, e.right);
     let v;
