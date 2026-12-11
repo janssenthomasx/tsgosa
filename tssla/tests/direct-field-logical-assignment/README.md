@@ -1,23 +1,27 @@
 # Logical assignments on direct local data fields
 
-The existing scalar logical-assignment rules also cover a direct dot field
-on an uncaptured const in a named function, when that const is initialized
-by an ordinary object literal with a known, ordered scalar data layout.
-The field may be a number, boolean, string, or their existing optional
-forms. A missing optional field can use its existing presence slot; the
-object layout does not change.
+The existing scalar rules for `??=`, `&&=`, and `||=` cover a direct
+dot field or a string-literal bracket key on an uncaptured const in a
+named function. That const must come from an ordinary object literal
+with a known, ordered scalar data layout. The field may be a number,
+boolean, string, or their existing optional forms. A missing optional
+field can use its existing presence slot; the object layout does not change.
 
 The receiver handle is loaded once and retained across RHS evaluation.
-Only a taken and normally completed RHS writes the field. The expression
-returns the selected value, not a test, and retains the normal distinction
-between nullish coalescing and truthiness. Other fields and ordinary
-assignment behavior are unchanged.
+A string-literal key selects the same statically known field slot as its
+dot spelling, where available, and a write invalidates any corresponding
+dot-field narrowing. Only a taken and normally completed RHS writes the
+field. The expression returns the selected value, not a test, and retains
+the normal distinction between nullish coalescing and truthiness. Other
+fields and ordinary assignment behavior are unchanged.
 
-This does not extend the rule to computed access or computed literal keys,
-arrays, accessors, prototype fields, property reordering, captured values,
+This does not extend the rule to number operands, key variables, other
+computed target expressions, computed keys in the initializer, arrays,
+accessors, prototype fields, property reordering, captured values,
 module variables, object spread, alias bindings as targets, mutable
-receivers, or objects from opaque calls. A structural type alone does not
-establish that a value is an own-data literal.
+receivers, or objects from opaque calls. A structural type alone does
+not establish that a value is an own-data literal. The string literal
+`'0'` is one key spelling; a numeric operand `0` remains outside scope.
 
 Run with the tools pinned in the [strict profile](../strict-profile/README.md):
 
@@ -25,5 +29,7 @@ Run with the tools pinned in the [strict profile](../strict-profile/README.md):
       node --test tssla/tests/direct-field-logical-assignment/run.mjs
 
 The lanes are TypeScript strict, Node erase-only, and TSA → SA check →
-build-exe → actual native execution. Native exit and raw streams must match
-Node. Set TSA_TRANSLATOR to reproduce the earlier baseline.
+build-exe → actual native execution. Native exit and raw streams must
+match Node. Separate scope controls must type-check, execute as JS, and
+then emit the named lowering refusal rather than being mistaken for a
+native match. Set TSA_TRANSLATOR to reproduce the earlier baseline.

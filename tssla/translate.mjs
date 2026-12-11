@@ -14922,19 +14922,22 @@ function logicalAssignmentTarget(c, left, op) {
     checkLogicalBindingCapture(c, left.name, op);
     return { ty: info.ty, read: () => c.loadVar(info), write: v => c.storeVar(info, v) };
   }
-  if (c.scalarAssignmentEntry && left.type === 'MemberExpression' && !left.optional && !left.computed
-      && isId(left.object) && isId(left.property)) {
-    const record = c.lookup(left.object.name);
+  if (c.scalarAssignmentEntry && left.type === 'MemberExpression' && !left.optional && isId(left.object)) {
+    // For computed access, memberName returns a key only for a pure
+    // string literal. Do not evaluate or coerce any other key expression.
+    const key = left.computed ? memberName(left) : (isId(left.property) ? left.property.name : null);
+    const record = key === null ? null : c.lookup(left.object.name);
     if (record?.fixedLogicalRecord && !record.rtKey && !record.cell && !record.narrowOrig) {
       checkLogicalBindingCapture(c, left.object.name, op);
       const fields = record.ty.fields;
-      const key = left.property.name;
       const fi = findField(fields, key);
       if (fi >= 0) {
         const f = fields[fi], offset = fieldOffset(fields, fi);
         const inner = fieldInner(f);
         const ty = fieldIsOpt(f) ? optT(inner) : inner;
-        invalidateMemberNarrow(c, memberPathKey(left));
+        // A literal bracket key can alias a narrowed dot path. A dot
+        // inside a key is not a path separator, so omit such keys here.
+        if (!key.includes('.')) invalidateMemberNarrow(c, left.object.name + '.' + key);
         // Keep the original receiver through RHS evaluation so the write
         // uses the very same reference as the read. The proof below comes
         // from the const initializer, not just a structural annotation.

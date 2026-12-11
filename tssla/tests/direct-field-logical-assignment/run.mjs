@@ -16,21 +16,33 @@ delete env.NODE_PATH;
 
 assert.ok(tsc, 'set TSA_TSC to the official TypeScript package bin/tsc for the independent strict lane');
 
-function run(lane, command, args, cwd) {
+function run(lane, command, args, cwd, expectedStatus = 0) {
   const r = spawnSync(command, args, { cwd, env, timeout: 120_000, maxBuffer: 8 * 1024 * 1024 });
   assert.ifError(r.error);
   assert.equal(r.signal, null, lane + ' received a signal');
-  assert.equal(r.status, 0, lane + '\n' + r.stdout.toString() + r.stderr.toString());
+  assert.equal(r.status, expectedStatus, lane + '\n' + r.stdout.toString() + r.stderr.toString());
   return r;
 }
 
-for (const [file, purpose] of [
+for (const [file, purpose, outsideScope] of [
   ['required-fields.ts', 'direct scalar fields keep their layout and update only the chosen field'],
   ['optional-fields.ts', 'nullable and absent fields retain null flavor and scalar truthiness'],
   ['stable-handle.ts', 'read and write the same pinned handle across a side-effecting RHS'],
   ['throw-and-scope.ts', 'a throw does not commit a field write and lexical shadowing is preserved'],
   ['ordinary-field.ts', 'existing field reads, coalescing and plain writes are unchanged'],
   ['../local-truthy-assignments/selected-effects.ts', 'local scalar logical assignments remain unchanged'],
+  ['bracket-field-positions.ts', 'literal keys address their exact slots and preserve adjacent fields'],
+  ['bracket-scalar-states.ts', 'literal-key operations preserve null, undefined, falsy values and NaN'],
+  ['bracket-reference-effects.ts', 'literal-key read and write share the old reference across effects and throws'],
+  ['bracket-dot-narrowing.ts', 'literal-key writes invalidate the corresponding dot-field narrowing'],
+  ['bracket-key-spelling.ts', 'empty and numeric-looking strings are exact static keys, not numeric coercion'],
+  ['boundary/numeric-key.ts', 'a numeric operand is not a string literal key', true],
+  ['boundary/const-key.ts', 'an identifier is not a string literal key', true],
+  ['boundary/dynamic-call.ts', 'an effectful key expression is not evaluated by the scoped lowering', true],
+  ['boundary/array-key.ts', 'a literal key does not grant array access the data-record proof', true],
+  ['boundary/alias.ts', 'a literal key does not grant a const alias initializer data-record proof', true],
+  ['boundary/accessor.ts', 'a literal key does not grant accessor receivers data-record proof', true],
+  ['boundary/computed-initializer.ts', 'a literal key does not grant computed object initializers data-record proof', true],
 ]) {
   test(purpose, async (t) => {
     const cwd = mkdtempSync(path.join(tmpdir(), 'tssla-direct-field-logical-assignment-'));
@@ -48,6 +60,14 @@ for (const [file, purpose] of [
       await t.test('Node erase-only oracle', () => {
         expected = run('Node', process.execPath, ['--no-warnings', '--experimental-strip-types', src], cwd);
       });
+      if (outsideScope) {
+        await t.test('TSA CLI rejects the unchanged support boundary by name', () => {
+          const lower = run('TSA scope', process.execPath, [translator, src], cwd, 3);
+          assert.equal(lower.stdout.length, 0);
+          assert.match(lower.stderr.toString(), /^REJECT UNSUPPORTED_LOGICAL_ASSIGN_TARGET(?: |$)/);
+        });
+        return;
+      }
       await t.test('TSA CLI, SA check, and the real native executable', () => {
         const ir = path.join(cwd, 'case.sa');
         const binary = path.join(cwd, process.platform === 'win32' ? 'case.exe' : 'case');
