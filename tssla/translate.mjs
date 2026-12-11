@@ -22741,6 +22741,90 @@ function genStaticRecordForIn(c, st, keys) {
   c.fn.block(Lend);
   c.popScope();
 }
+// This profile does not change iterator protocols, scope/capture rules,
+// or optional containers. A simple uncaptured lexical binding needs
+// only the next existing string value from the cursor.
+function plainStringForOfBinding(st) {
+  const d = st.left.type === 'VariableDeclaration' && st.left.declarations.length === 1
+    ? st.left.declarations[0] : null;
+  if (st.await || !isId(d?.id) || !['const', 'let'].includes(st.left.kind)) return null;
+  // Don't claim the RHS can access/capture its own as-yet-uninitialized binding.
+  for (const ref of walk(st.right)) if (isId(ref, d.id.name)) return null;
+  return nestedCallableNames({ body: st.body, params: [] }).has(d.id.name) ? null : d.id.name;
+}
+function genScalarStringForOf(c, st, iter, name) {
+  // Evaluate (and if needed unwind) before opening the lexical binding.
+  // The captured value, not the expression, supplies every iteration.
+  excRouteIfThrown(c, iter);
+  c.pushScope();
+  const elem = c.allocVar(name, STR, {});
+  const saved = c.fresh('s'), cursor = c.fresh('s');
+  c.ins(saved + ' = stack_alloc 8');
+  c.ins(cursor + ' = stack_alloc 8');
+  c.ins('store ' + saved + '+0, ' + iter.reg + ' as ptr');
+  c.dropV(iter);
+  c.ins('store ' + cursor + '+0, 0 as u64');
+  const Lcheck = c.newLabel('SFC'), Lbody = c.newLabel('SFB');
+  const Lstop = c.newLabel('SFS'), Lend = c.newLabel('SFE');
+  c.fn.jmp(Lcheck);
+  c.fn.block(Lcheck);
+  const str = c.fresh('r'), len = c.fresh('r'), pos = c.fresh('r'), more = c.fresh('r');
+  c.ins(str + ' = load ' + saved + '+0 as ptr');
+  c.ins(len + ' = load ' + str + '+0 as u64');
+  c.ins(pos + ' = load ' + cursor + '+0 as u64');
+  c.ins(more + ' = ult ' + pos + ', ' + len);
+  c.fn.br(more, Lbody, Lstop);
+  c.fn.block(Lbody);
+  // For an already represented Unicode scalar, its leading UTF-8 byte
+  // determines the span (1–4 bytes). The only byte load is under pos<len;
+  // copying and advancing never exceed the stored length, even if the
+  // internal byte source is outside the well-formed-string contract.
+  const data = c.fresh('r'), offset = c.fresh('r'), ptr = c.fresh('r');
+  const lead = c.fresh('r'), rem = c.fresh('r'), possibleLead = c.fresh('r');
+  c.ins(data + ' = ptr_add ' + str + ', 8');
+  c.ins(ptr + ' = ptr_add ' + data + ', ' + pos);
+  c.ins('!' + data);
+  c.ins(lead + ' = load ' + ptr + '+0 as u8');
+  c.ins('!' + ptr);
+  c.ins(rem + ' = sub ' + len + ', ' + pos);
+  c.ins('!' + len);
+  c.ins(possibleLead + ' = ult ' + lead + ', 245');
+  c.ins(offset + ' = add ' + pos + ', 1');
+  let end = offset;
+  for (const [first, bytes] of [[194, 2], [224, 3], [240, 4]]) {
+    const large = c.fresh('r'), usable = c.fresh('r'), fits = c.fresh('r');
+    const take = c.fresh('r'), extra = c.fresh('r'), advanced = c.fresh('r');
+    c.ins(large + ' = uge ' + lead + ', ' + first);
+    c.ins(usable + ' = and ' + large + ', ' + possibleLead);
+    c.ins('!' + large);
+    c.ins(fits + ' = uge ' + rem + ', ' + bytes);
+    c.ins(take + ' = and ' + usable + ', ' + fits);
+    c.ins('!' + usable); c.ins('!' + fits);
+    c.ins(extra + ' = zext ' + take + ' as u64');
+    c.ins('!' + take);
+    c.ins(advanced + ' = add ' + end + ', ' + extra);
+    c.ins('!' + end); c.ins('!' + extra);
+    end = advanced;
+  }
+  c.ins('!' + lead); c.ins('!' + rem); c.ins('!' + possibleLead);
+  const value = c.fresh('r');
+  c.ins(value + ' = call @__ts_str_slice(' + str + ', ' + pos + ', ' + end + ')');
+  c.ins('!' + str); c.ins('!' + pos);
+  c.ins('store ' + cursor + '+0, ' + end + ' as u64');
+  c.ins('!' + end);
+  c.storeVar(elem, { reg: value, ty: STR });
+  // Cursor advance is already recorded. No temporary iterator registers
+  // can reach a user break, continue, return or try-unwind edge.
+  c.loops.push({ breakTo: Lend, continueTo: Lcheck, labels: takeLabels(c) });
+  genStmt(c, st.body);
+  c.loops.pop();
+  if (!c.fn.terminated) c.fn.jmp(Lcheck);
+  c.fn.block(Lstop);
+  c.ins('!' + str); c.ins('!' + len); c.ins('!' + pos);
+  c.fn.jmp(Lend);
+  c.fn.block(Lend);
+  c.popScope();
+}
 export function genStmt(c, st) {
   switch (st.type) {
     case 'BlockStatement': c.pushScope(); genBlock(c, st.body); c.popScope(); return;
@@ -22867,13 +22951,18 @@ export function genStmt(c, st) {
     }
     case 'ForOfStatement': {
       let iter = genExpr(c, st.right);
+      const scalarBinding = iter.ty.k === 'str' ? plainStringForOfBinding(st) : null;
+      if (scalarBinding !== null) {
+        genScalarStringForOf(c, st, iter, scalarBinding);
+        return;
+      }
       // (typed-oob) Index reads return opt(elem): for-of over ms[i]
       // unwraps present; absent payload 0 traps on len load like other
       // member reads on undefined (JS throws TypeError).
       if (iter.ty.k === 'opt') { if (iter.present) c.ins('!' + iter.present); iter = { reg: iter.reg, ty: iter.ty.inner }; }
       if (iter.ty.k !== 'arr' && iter.ty.k !== 'tup' && iter.ty.k !== 'str') throw unsupported('FOR_OF', 'for-of over ' + iter.ty.k);
-      // strings iterate by byte (the string layer is byte-indexed, 6-5):
-      // each element is the 1-byte string at that offset
+      // Legacy string subjects/bindings outside the scalar profile still
+      // use the earlier byte loop. Array and tuple paths are unchanged.
       const elemTy = iter.ty.k === 'arr' ? iter.ty.elem
         : iter.ty.k === 'str' ? STR
         : (iter.ty.elems.length && iter.ty.elems.every(t => typeKey(t) === typeKey(iter.ty.elems[0]))) ? iter.ty.elems[0] : ANY;
