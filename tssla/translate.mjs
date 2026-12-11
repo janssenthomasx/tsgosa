@@ -22910,7 +22910,8 @@ export function declarePatternOnly(c, pattern, srcTy) {
   return leafTys;
 }
 
-function numericArrayLiteralElement(n) {
+function localArrayLiteralElement(n, elemKind) {
+  if (elemKind === 'bool') return n?.type === 'Literal' && typeof n.value === 'boolean';
   return !!n && ((n.type === 'Literal' && typeof n.value === 'number')
     || (n.type === 'UnaryExpression' && (n.operator === '+' || n.operator === '-')
       && n.argument.type === 'Literal' && typeof n.argument.value === 'number'));
@@ -22927,11 +22928,17 @@ function localArraySlotBindings(body) {
     for (const d of st.declarations) {
       if (!isId(d.id) || !d.init || byName.has(d.id.name)) continue;
       const annotation = d.id.typeAnnotation?.typeAnnotation;
-      if (annotation && !(annotation.type === 'TSArrayType' && annotation.elementType.type === 'TSNumberKeyword')) continue;
+      const keyword = annotation?.type === 'TSArrayType' ? annotation.elementType.type : null;
+      const annotatedKind = keyword === 'TSNumberKeyword' ? 'num' : keyword === 'TSBooleanKeyword' ? 'bool' : null;
+      if (annotation && !annotatedKind) continue;
       let group = isId(d.init) ? byName.get(d.init.name) : null;
+      if (group && annotatedKind && group.elemKind !== annotatedKind) continue;
+      // The typed boolean path shares the same backing-pointer slot and
+      // eight-byte element stride; its literal payloads remain ordinary i64.
+      const elemKind = annotatedKind || 'num';
       if (!group && d.init.type === 'ArrayExpression' && (annotation || d.init.elements.length)
-          && d.init.elements.every(numericArrayLiteralElement)) {
-        group = { decls: [], local: true };
+          && d.init.elements.every(n => localArrayLiteralElement(n, elemKind))) {
+        group = { decls: [], local: true, elemKind };
         groups.push(group);
       }
       if (!group) continue;
@@ -22942,7 +22949,7 @@ function localArraySlotBindings(body) {
     }
   }
   if (!groups.some(g => g.decls.length > 1)) return null;
-  const localUse = (n, p, gp) => {
+  const localUse = (n, p, gp, elemKind) => {
     // Strict comparison of plain identifiers neither leaks nor mutates them.
     if (p?.type === 'BinaryExpression' && (p.operator === '===' || p.operator === '!==')
         && isId(p.left) && isId(p.right)) return true;
@@ -22950,21 +22957,22 @@ function localArraySlotBindings(body) {
     if (gp?.type === 'UpdateExpression' || (gp?.type === 'UnaryExpression' && gp.operator === 'delete')) return false;
     if (p.computed) {
       return p.property.type === 'Literal' && Number.isSafeInteger(p.property.value) && p.property.value >= 0
-        && (gp?.left !== p || (gp.type === 'AssignmentExpression' && gp.operator === '=' && numericArrayLiteralElement(gp.right)));
+        && (gp?.left !== p || (gp.type === 'AssignmentExpression' && gp.operator === '=' && localArrayLiteralElement(gp.right, elemKind)));
     }
     if (isId(p.property, 'length')) return gp?.left !== p;
     // Literal operands keep a previously evaluated receiver/index from
     // straddling another growth (and avoid changing argument evaluation).
-    return gp?.type === 'CallExpression' && gp.callee === p && !gp.optional
-      && ['push', 'unshift', 'splice'].includes(memberName(p))
-      && gp.arguments.every(numericArrayLiteralElement);
+    if (gp?.type !== 'CallExpression' || gp.callee !== p || gp.optional) return false;
+    const method = memberName(p);
+    return ['push', 'unshift', 'splice'].includes(method)
+      && gp.arguments.every((arg, i) => localArrayLiteralElement(arg, method === 'splice' && i < 2 ? 'num' : elemKind));
   };
   const scan = (n, p, gp, nested) => {
     if (!n || typeof n !== 'object') return;
     if (Array.isArray(n)) { for (const x of n) scan(x, p, gp, nested); return; }
     if (isId(n)) {
       const g = byName.get(n.name);
-      if (g && !bindingIds.has(n) && (nested || !localUse(n, p, gp))) g.local = false;
+      if (g && !bindingIds.has(n) && (nested || !localUse(n, p, gp, g.elemKind))) g.local = false;
       return;
     }
     nested ||= n.type === 'FunctionDeclaration' || n.type === 'FunctionExpression'
@@ -22975,7 +22983,7 @@ function localArraySlotBindings(body) {
     }
   };
   scan(body, null, null, false);
-  return new Set(groups.filter(g => g.local && g.decls.length > 1).flatMap(g => g.decls));
+  return new Map(groups.filter(g => g.local && g.decls.length > 1).flatMap(g => g.decls.map(d => [d, g.elemKind])));
 }
 
 export function genVarDecl(c, st) {
@@ -23002,7 +23010,8 @@ export function genVarDecl(c, st) {
     const cell = c.capturedNames ? c.capturedNames.has(name) : false;
     let symId = undefined;
     if (d.init && d.init.type === 'CallExpression' && isId(d.init.callee, 'Symbol')) symId = G.symDecls++;
-    const localArray = c.localArraySlotBindings?.has(d) && !cell && ty.k === 'arr' && ty.elem.k === 'num';
+    const localElemKind = c.localArraySlotBindings?.get(d);
+    const localArray = localElemKind && !cell && ty.k === 'arr' && ty.elem.k === localElemKind;
     const source = localArray && isId(d.init) ? c.lookup(d.init.name) : null;
     if (source?.localArraySlot && sameTy(source.ty, ty)) {
       // A same-type const identifier read is effect-free. Both names load
