@@ -12636,10 +12636,14 @@ export function genExpr(c, e) {
     case 'AwaitExpression': throw unsupported('ASYNC', 'await outside async (scan should have caught)');
     case 'SpreadElement': throw unsupported('SPREAD', 'spread in expression position');
     case 'ParenthesizedExpression': return genExpr(c, e.expression);
-    // (mlq) Optional chaining (`a?.b`, `a?.b()`): oxc wraps the access in a
-    // ChainExpression; unwrap it — the inner optional member/call is handled
-    // by genMemberRead (optChainRead) / the call path.
-    case 'ChainExpression': return genExpr(c, e.expression);
+    // (mlq) Oxc wraps an optional chain in ChainExpression. Only the
+    // one-hop primitive call below uses this boundary; other chains
+    // keep the existing member/call lowering.
+    case 'ChainExpression': {
+      const call = e.expression;
+      if (isSingleOptionalToString(call)) return genMemberCall(c, call, true);
+      return genExpr(c, call);
+    }
     default: throw unsupported('EXPR_' + e.type, 'expression form ' + e.type);
   }
 }
@@ -16743,7 +16747,77 @@ export function arrayStaticCall(c, mn, e) {
   throw unsupported('ARRAY_STATIC', 'Array.' + mn);
 }
 
-export function genMemberCall(c, e) {
+// This rule covers receiver?.toString(), not an optional callee or a
+// continuation of a longer unparenthesized chain. A static string key is
+// equivalent to dot notation and needs no runtime key evaluation.
+function isSingleOptionalToString(e) {
+  if (e.type !== 'CallExpression' || e.optional || e.arguments.length ||
+      e.callee.type !== 'MemberExpression' || !e.callee.optional || memberName(e.callee) !== 'toString') return false;
+  for (let n = e.callee.object; n;) {
+    if (n.type === 'MemberExpression' || n.type === 'CallExpression') {
+      if (n.optional) return false;
+      n = n.type === 'MemberExpression' ? n.object : n.callee;
+    } else if (n.type === 'TSNonNullExpression') n = n.expression;
+    else break;
+  }
+  return true;
+}
+
+function lowerOptionalScalarToString(c, base) {
+  const inner = base.ty.k === 'opt' ? base.ty.inner : base.ty;
+  const ty = inner.k === 'lit' ? inner.base : inner;
+  if (!base.reg || !['num', 'bool', 'str'].includes(ty.k) ||
+      (base.ty.k === 'opt' && !base.present)) return null;
+  const raw = { reg: base.reg, ty, borrow: base.borrow };
+
+  const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
+  const pslot = c.fresh('s'); c.ins(pslot + ' = stack_alloc 8');
+  const Labs = c.newLabel('OST_ABSENT'), Lval = c.newLabel('OST_VALUE'), Lend = c.newLabel('OST_END');
+  const saveAbsent = () => {
+    c.dropV(raw);
+    // Both undefined and null receivers produce undefined, not a null
+    // result and not the string "undefined". Initialize the payload too.
+    c.ins('store ' + slot + '+0, 0 as ptr');
+    c.ins('store ' + pslot + '+0, 0 as i64');
+    c.fn.jmp(Lend);
+  };
+  // An absent option need not have an initialized payload. Inspect the
+  // carrier only if the option is present (or the value is a bare slot).
+  if (base.present) {
+    const has = c.fresh('r'); c.ins(has + ' = eq ' + base.present + ', 1'); c.ins('!' + base.present);
+    const Lraw = c.newLabel('OST_RAW'), LoptAbsent = c.newLabel('OST_OPT_ABSENT');
+    c.fn.br(has, Lraw, LoptAbsent);
+    c.fn.block(LoptAbsent);
+    saveAbsent();
+    c.fn.block(Lraw);
+  }
+  // Some typed reads carry a sentinel in the scalar slot itself. Test the
+  // exact bits, not generic NaN or falsiness.
+  const ua = absentCond(c, raw, 'undefined'), na = absentCond(c, raw, 'null');
+  const isAbsent = c.fresh('r'); c.ins(isAbsent + ' = or ' + ua + ', ' + na);
+  c.ins('!' + ua); c.ins('!' + na);
+  c.fn.br(isAbsent, Labs, Lval);
+  c.fn.block(Labs);
+  saveAbsent();
+  c.fn.block(Lval);
+  let text = raw;
+  if (ty.k !== 'str') {
+    const r = c.fresh('r');
+    c.ins(r + ' = call @__ts_' + (ty.k === 'num' ? 'num' : 'bool') + '_str(' + raw.reg + ')');
+    c.dropV(raw);
+    text = { reg: r, ty: STR };
+  }
+  c.ins('store ' + slot + '+0, ' + text.reg + ' as ptr'); c.dropV(text);
+  c.ins('store ' + pslot + '+0, 1 as i64');
+  c.fn.jmp(Lend);
+  c.fn.block(Lend);
+  const reg = c.fresh('r'), present = c.fresh('r');
+  c.ins(reg + ' = load ' + slot + '+0 as ptr');
+  c.ins(present + ' = load ' + pslot + '+0 as i64');
+  return { reg, ty: optT(STR), present };
+}
+
+export function genMemberCall(c, e, optionalScalarToString = false) {
   const callee = e.callee;
   const mn = memberName(callee);
   const obj = callee.object;
@@ -16754,6 +16828,10 @@ export function genMemberCall(c, e) {
   // the previous behaviour (registered).
   if (callee.optional && obj.type === 'Identifier') {
     const base0 = genExpr(c, obj);
+    if (optionalScalarToString) {
+      const out = lowerOptionalScalarToString(c, base0);
+      if (out) return out;
+    }
     if (['num', 'enum', 'bool', 'str', 'date'].includes(base0.ty.k) || isPtrKind(base0.ty.k)) {
       const mt0 = typeOfExpr(c, e);
       const outTy0 = mt0.k === 'opt' ? mt0 : optT(mt0);
@@ -16870,6 +16948,10 @@ export function genMemberCall(c, e) {
     return arrMethod(c, base, mn, e);
   }
   const base = genExpr(c, obj);
+  if (optionalScalarToString) {
+    const out = lowerOptionalScalarToString(c, base);
+    if (out) return out;
+  }
   switch (base.ty.k) {
     case 'str': return strMethod(c, base, mn, e);
     case 'num': case 'enum': return numMethod(c, base, mn, e);
