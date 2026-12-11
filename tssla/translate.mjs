@@ -9982,6 +9982,7 @@ export class Ctx {
     let pslot = null;
     if (ty.k === 'opt') { pslot = this.fresh('s'); this.ins(pslot + ' = stack_alloc 8'); }
     const info = { name, ty, slot, pslot, cell, rtKey: null, maybeUndef: !!opts.maybeUndef, symId: opts.symId };
+    if (opts.mutableScalarLocal) info.mutableScalarLocal = true;
     this.declare(name, info);
     return info;
   }
@@ -14844,7 +14845,84 @@ export function dupValue(c, v) {
   }
   return { reg: d, ty: v.ty };
 }
+function nestedCallableNames(node) {
+  const names = new Set();
+  for (const root of [node.body, ...node.params]) {
+    for (const n of walk(root)) {
+      if (['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression', 'ObjectMethod',
+        'ClassDeclaration', 'ClassExpression'].includes(n.type)) {
+        for (const ref of walk(n)) if (isId(ref)) names.add(ref.name);
+      }
+    }
+  }
+  return names;
+}
+function genLocalNullishAssign(c, e) {
+  const info = isId(e.left) ? c.lookup(e.left.name) : null;
+  if (!c.scalarAssignmentEntry || !info?.mutableScalarLocal || info.rtKey || info.cell || info.narrowOrig) {
+    throw unsupported('LOGICAL_ASSIGN_TARGET', '??= requires an ordinary mutable local scalar binding');
+  }
+  c.scalarAssignmentNestedNames ||= nestedCallableNames(c.scalarAssignmentEntry);
+  if (c.scalarAssignmentNestedNames.has(e.left.name)) {
+    throw unsupported('LOGICAL_ASSIGN_TARGET', '??= on a binding used by a nested callable');
+  }
+  const ty = info.ty;
+  const inner = ty.k === 'opt' ? ty.inner : ty;
+  if (!['num', 'bool', 'str'].includes(inner.k)) {
+    throw unsupported('LOGICAL_ASSIGN_TARGET', '??= requires a number, boolean, or string slot');
+  }
+
+  // Read the reference once. Separate predecessor blocks keep SA's branch
+  // condition lifetimes local. An absent option need not have a payload
+  // worth inspecting; a present/raw slot can still carry a sentinel.
+  const old = c.loadVar(info);
+  const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
+  const pslot = ty.k === 'opt' ? c.fresh('s') : null;
+  if (pslot) c.ins(pslot + ' = stack_alloc 8');
+  const Lrhs = c.newLabel('NARHS'), Lkeep = c.newLabel('NAKEEP'), Lend = c.newLabel('NAEND');
+  const missing = () => { c.dropV(old); c.fn.jmp(Lrhs); };
+  const save = v => {
+    c.ins('store ' + slot + '+0, ' + v.reg + ' as ' + saTy(inner));
+    if (pslot) c.ins('store ' + pslot + '+0, ' + (v.present || '1') + ' as i64');
+    c.dropV(v);
+    c.fn.jmp(Lend);
+  };
+  if (old.present) {
+    const has = c.fresh('r'); c.ins(has + ' = eq ' + old.present + ', 1');
+    c.ins('!' + old.present); delete old.present;
+    const Lraw = c.newLabel('NARAW'), Labs = c.newLabel('NAOPTABS');
+    c.fn.br(has, Lraw, Labs);
+    c.fn.block(Labs); missing();
+    c.fn.block(Lraw);
+  }
+  const raw = { reg: old.reg, ty: inner };
+  const u = absentCond(c, raw, 'undefined'), n = absentCond(c, raw, 'null');
+  const no = c.fresh('r'); c.ins(no + ' = or ' + u + ', ' + n);
+  c.ins('!' + u); c.ins('!' + n);
+  const Labs = c.newLabel('NARAWABS');
+  c.fn.br(no, Labs, Lkeep);
+  c.fn.block(Labs); missing();
+  c.fn.block(Lkeep); save(old);
+  c.fn.block(Lrhs);
+  const v = genExpr(c, e.right);
+  const own = v.ty.k === 'opt' ? v.ty.inner : v.ty;
+  const nullish = own.k === 'null' || own.k === 'undef';
+  if ((nullish && ty.k !== 'opt') || (!nullish && scalarKind(own) !== inner.k)
+      || (v.ty.k === 'opt' && ty.k !== 'opt')) {
+    throw unsupported('LOGICAL_ASSIGN_VALUE', '??= value does not fit the declared scalar binding');
+  }
+  excRouteIfThrown(c, v);
+  const next = c.coerce(v, ty);
+  c.storeVar(info, dupValue(c, next));
+  save(next);
+  c.fn.block(Lend);
+  const out = { reg: c.fresh('r'), ty };
+  c.ins(out.reg + ' = load ' + slot + '+0 as ' + saTy(inner));
+  if (pslot) { out.present = c.fresh('r'); c.ins(out.present + ' = load ' + pslot + '+0 as i64'); }
+  return out;
+}
 export function genAssign(c, e) {
+  if (e.operator === '??=') return genLocalNullishAssign(c, e);
   if ((e.left.type === 'ArrayPattern' || e.left.type === 'ObjectPattern') && e.operator === '=') {
     const srcTy = typeOfExpr(c, e.right);
     let v;
@@ -23306,7 +23384,8 @@ export function genVarDecl(c, st) {
       c.declare(name, { ...source, name, ty });
       continue;
     }
-    const info = c.allocVar(name, ty, { cell, symId });
+    const info = c.allocVar(name, ty, { cell, symId,
+      mutableScalarLocal: st.kind === 'let' && !!(d.init || ty.k === 'opt') });
     if (localArray && d.init.type === 'ArrayExpression') info.localArraySlot = true;
     if (d.init) {
       let v;
@@ -23435,6 +23514,7 @@ export function buildFunction(job) {
     superName: ci ? ci.superName : null, isCtor: fnKind === 'ctor',
   });
   c.capturedNames = capturedNamesOf(c, node && node.body && node.body.type === 'BlockStatement' ? node.body.body : [], []);
+  if (fnKind === 'fn' && node?.type === 'FunctionDeclaration') c.scalarAssignmentEntry = node;
   if (fnKind === 'fn' && node?.body?.type === 'BlockStatement') c.localArraySlotBindings = localArraySlotBindings(node.body);
   // bind params
   fnTy.params.forEach((p, i) => {
@@ -23454,7 +23534,7 @@ export function buildFunction(job) {
       c.dropV(src);
       return;
     }
-    const info = c.allocVar(p.name, p.ty, { cell: c.capturedNames.has(p.name) });
+    const info = c.allocVar(p.name, p.ty, { cell: c.capturedNames.has(p.name), mutableScalarLocal: !!c.scalarAssignmentEntry });
     if (p.ty.k === 'opt') {
       c.ins('store ' + info.slot + '+0, ' + regs[0] + ' as ' + saTy(p.ty.inner));
       c.ins('!' + regs[0]);
