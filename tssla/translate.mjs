@@ -11709,6 +11709,55 @@ export class Ctx {
         this.ins(out + ' = load ' + slot + '+0 as ptr');
         return { reg: out, ty: STR };
       }
+      case 'date': {
+        // (d31-qq) sentinel NaN bits stringify as undefined/null, like num;
+        // any other NaN is an invalid date, otherwise the ISO string.
+        const bits = this.fresh('r');
+        this.ins(bits + ' = bitcast ' + val.reg + ' as u64');
+        const isSent = this.fresh('r');
+        this.ins(isSent + ' = eq ' + bits + ', ' + UNDEF_NUM_BITS);
+        const isNullSent = this.fresh('r');
+        this.ins(isNullSent + ' = eq ' + bits + ', ' + NULL_NUM_BITS);
+        this.ins('!' + bits);
+        const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
+        const Lt = this.newLabel('TSDT'), Lf = this.newLabel('TSDF'), Le = this.newLabel('TSDE');
+        this.fn.br(isSent, Lt, Lf);
+        this.fn.block(Lt);
+        this.ins('!' + isNullSent);
+        this.ins('!' + val.reg);
+        const u = this.litStr('undefined');
+        this.ins('store ' + slot + '+0, ' + u.reg + ' as ptr'); this.ins('!' + u.reg);
+        this.fn.jmp(Le);
+        this.fn.block(Lf);
+        const Ln = this.newLabel('TSDN'), Lp = this.newLabel('TSDP');
+        this.fn.br(isNullSent, Ln, Lp);
+        this.fn.block(Ln);
+        this.ins('!' + val.reg);
+        const nn = this.litStr('null');
+        this.ins('store ' + slot + '+0, ' + nn.reg + ' as ptr'); this.ins('!' + nn.reg);
+        this.fn.jmp(Le);
+        this.fn.block(Lp);
+        const isn = this.fresh('r'); this.ins(isn + ' = call @__ts_is_nan(' + val.reg + ')');
+        const isnz = this.fresh('r'); this.ins(isnz + ' = ne ' + isn + ', 0'); this.ins('!' + isn);
+        const Lok = this.newLabel('TSDOK'), Lbad = this.newLabel('TSDBAD'), Lend = this.newLabel('TSDEND');
+        this.fn.br(isnz, Lbad, Lok);
+        this.fn.block(Lbad);
+        const inv = this.litStr('Invalid Date');
+        this.ins('store ' + slot + '+0, ' + inv.reg + ' as ptr'); this.ins('!' + inv.reg);
+        this.fn.jmp(Lend);
+        this.fn.block(Lok);
+        const ds = this.fresh('r');
+        this.ins(ds + ' = call @__ts_date_iso(' + val.reg + ')');
+        this.ins('store ' + slot + '+0, ' + ds + ' as ptr'); this.ins('!' + ds);
+        this.fn.jmp(Lend);
+        this.fn.block(Lend);
+        this.ins('!' + val.reg);
+        this.fn.jmp(Le);
+        this.fn.block(Le);
+        const out = this.fresh('r');
+        this.ins(out + ' = load ' + slot + '+0 as ptr');
+        return { reg: out, ty: STR };
+      }
       case 'bool': {
         // (any-absent-residual) bool sentinel -1 stringifies as
         // undefined, not true.
@@ -13668,11 +13717,11 @@ export function genLogical(c, e) {
       return { reg: out, ty: resTy };
     }
     if (l.ty.k === 'str' || isPtrKind(l.ty.k) || l.ty.k === 'num' ||
-        l.ty.k === 'enum' || l.ty.k === 'bool') {
+        l.ty.k === 'enum' || l.ty.k === 'bool' || l.ty.k === 'date') {
       // (string-slot) absent string slot (0 sentinel) is undefined:
       // ?? falls through to the right operand.
       // (ptr-slot) both ptr sentinels (0 undefined / 1 null) fall through.
-      // (repr-matrix) num/bool slots likewise: absent sentinel (NaN
+      // (repr-matrix) num/bool/date slots likewise: absent sentinel (NaN
       // payload 1/2, -1/-2) falls through; present 0/false stays.
       const resTy = mergeTypes(l.ty.k === 'str' ? STR : l.ty, typeOfExpr(c, e.right));
       const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
@@ -13859,7 +13908,7 @@ export function unionToStr(c, v) {
     c.fn.block(Lcase);
     let pv = null;
     const ok = o.k === 'lit' ? o.base.k : o.k;
-    if (ok === 'num' || ok === 'enum') { pv = c.fresh('r'); c.ins(pv + ' = bitcast ' + pay + ' as f64'); }
+    if (ok === 'num' || ok === 'enum' || ok === 'date') { pv = c.fresh('r'); c.ins(pv + ' = bitcast ' + pay + ' as f64'); }
     else if (ok === 'bool') { pv = pay; }
     else if (ok === 'null' || ok === 'undef') { pv = null; }
     else { pv = c.fresh('r'); c.ins(pv + ' = bitcast ' + pay + ' as ptr'); }
