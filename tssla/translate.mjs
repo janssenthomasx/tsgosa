@@ -18608,12 +18608,54 @@ export function arrSplice(c, e, arrTy) {
   c.ins('!' + start);
   return finish({ reg: removed, ty: arrT(elemTy) });
 }
+// Array.join has two conversion rules distinct from an ordinary String():
+// holes/undefined/null contribute an empty field, but only an undefined
+// separator selects ",". The existing typed sentinels and option flags
+// suffice; no distinction between holes and explicit undefined is needed.
+function arrayJoinText(c, v, separator = false) {
+  const fallback = separator ? ',' : '';
+  if (v.ty.k === 'undef' || (!separator && v.ty.k === 'null')) {
+    c.dropV(v);
+    return c.litStr(fallback);
+  }
+  const inner = v.ty.k === 'opt' ? v.ty.inner : v.ty;
+  if (!['num', 'bool', 'str'].includes(scalarKind(inner))) return c.toStr(v);
+  const raw = { reg: v.reg, ty: inner.k === 'lit' ? inner.base : inner };
+  const combine = (op, left, right) => {
+    const out = c.fresh('r');
+    c.ins(out + ' = ' + op + ' ' + left + ', ' + right);
+    c.ins('!' + left); c.ins('!' + right);
+    return out;
+  };
+  let useFallback = absentCond(c, raw, 'undefined');
+  if (!separator) useFallback = combine('or', useFallback, absentCond(c, raw, 'null'));
+  if (v.ty.k === 'opt' && v.present) {
+    const flag = c.fresh('r');
+    c.ins(flag + ' = ' + (separator ? 'eq' : 'ne') + ' ' + v.present + ', 1');
+    useFallback = separator
+      ? combine('or', absentCond(c, v, 'undefined'), combine('and', flag, useFallback))
+      : combine('or', flag, useFallback);
+  }
+  const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
+  const Lfallback = c.newLabel('JTXT_FALLBACK'), Lvalue = c.newLabel('JTXT_VALUE'), Lend = c.newLabel('JTXT_END');
+  c.fn.br(useFallback, Lfallback, Lvalue);
+  const save = (text) => {
+    c.ins('store ' + slot + '+0, ' + text.reg + ' as ptr'); c.dropV(text);
+    c.fn.jmp(Lend);
+  };
+  c.fn.block(Lfallback); c.dropV(v); save(c.litStr(fallback));
+  c.fn.block(Lvalue); save(c.toStr(v));
+  c.fn.block(Lend);
+  const out = c.fresh('r'); c.ins(out + ' = load ' + slot + '+0 as ptr');
+  return { reg: out, ty: STR };
+}
+
 export function arrMethod(c, base, mn, e) {
   const bt = base.ty;
   const elemTy = bt.k === 'arr' ? bt.elem : ANY;
   switch (mn) {
     case 'join': {
-      const sep = e.arguments.length ? c.toStr(genExpr(c, e.arguments[0])) : c.litStr(',');
+      const sep = e.arguments.length ? arrayJoinText(c, genExpr(c, e.arguments[0]), true) : c.litStr(',');
       const resSlot = c.fresh('s'); c.ins(resSlot + ' = stack_alloc 8');
       const empty = c.litStr('');
       c.ins('store ' + resSlot + '+0, ' + empty.reg + ' as ptr'); c.ins('!' + empty.reg);
@@ -18630,7 +18672,7 @@ export function arrMethod(c, base, mn, e) {
       c.fn.block(Lb);
       const idxF = c.fresh('r'); c.ins(idxF + ' = sitofp ' + i + ' as f64');
       const elem = arrIndexRead(c, { reg: base.reg, ty: bt }, bt, { reg: idxF, ty: NUM });
-      const es = c.toStr(elem);
+      const es = arrayJoinText(c, elem);
       const acc = c.fresh('r'); c.ins(acc + ' = load ' + resSlot + '+0 as ptr');
       const nz = c.fresh('r'); c.ins(nz + ' = ne ' + i + ', 0');
       c.ins('!' + i);

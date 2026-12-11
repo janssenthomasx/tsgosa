@@ -1,0 +1,11 @@
+const numbers: number[] = [1];
+numbers[4] = 5;
+numbers[2] = 3;
+const flags: boolean[] = [];
+flags[2] = true;
+flags[3] = false;
+const words: string[] = ['first'];
+words[2] = 'last';
+console.log(numbers.length, numbers.join());
+console.log(flags.length, flags.join('|'));
+console.log(words.length, words.join(':'));
