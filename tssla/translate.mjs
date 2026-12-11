@@ -23213,19 +23213,16 @@ function checkedCaughtNumericBinary(c, expression, initializedName = null) {
       return true;
     });
   };
-  if (!direct(forInReceiver(e.left))) return null;
-  // Evaluate the right call's entire argument list only after the left
-  // checkpoint below. One stable local Number update needs no cleanup
-  // beyond the ordinary call/operand paths.
-  const rhs = forInReceiver(e.right), rhsCall = direct(rhs, true);
-  const update = localUpdate(rhs);
-  const assign = rhs.type === 'AssignmentExpression' && rhs.operator === '='
-    && rhs.left.name !== initializedName && stableNumericLocal(c, rhs.left) && plain(rhs.right, 'num');
-  if (!rhsCall && !update && !assign && !plain(rhs, 'num')) return null;
-
-  // Only direct statements/initializers enter here, with no enclosing
-  // operand registers. A throw skips the remaining operand and operator;
-  // if the right call throws, release the saved left value as well.
+  const binaryPlan = expression => {
+    if (expression?.type !== 'BinaryExpression' || !caughtNumericBinaryOps.has(expression.operator)
+        || !direct(forInReceiver(expression.left))) return null;
+    // The checkpoint precedes the entire right call argument list.
+    const rhs = forInReceiver(expression.right), rhsCall = direct(rhs, true);
+    const update = localUpdate(rhs);
+    const assign = rhs.type === 'AssignmentExpression' && rhs.operator === '='
+      && rhs.left.name !== initializedName && stableNumericLocal(c, rhs.left) && plain(rhs.right, 'num');
+    return rhsCall || update || assign || plain(rhs, 'num') ? { expression, rhsCall } : null;
+  };
   const number = n => {
     const v = genExpr(c, n);
     if (v.ty.k !== 'num' || !v.reg || v.present || v.borrow) {
@@ -23233,12 +23230,31 @@ function checkedCaughtNumericBinary(c, expression, initializedName = null) {
     }
     return v;
   };
-  const l = number(e.left);
-  excRouteIfThrown(c, l);
-  const r = number(e.right);
-  if (rhsCall) excRouteIfThrown(c, r, [l.reg]);
-  return e.operator === '>>' || e.operator === '>>>'
-    ? numericRightShift(c, e.operator, l, r) : binaryOp(c, e.operator, l, r);
+  const emit = ({ expression: op, rhsCall }) => {
+    const l = number(op.left);
+    excRouteIfThrown(c, l);
+    const r = number(op.right);
+    if (rhsCall) excRouteIfThrown(c, r, [l.reg]);
+    return op.operator === '>>' || op.operator === '>>>'
+      ? numericRightShift(c, op.operator, l, r) : binaryOp(c, op.operator, l, r);
+  };
+  const plan = binaryPlan(e);
+  if (plan) return emit(plan);
+  // An outer Number addition may have one proved binary on its right.
+  // Finish proving both sides before emitting anything; do not recurse
+  // through arbitrary operand trees.
+  if (e.operator !== '+' || !plain(e.left, 'num')) return null;
+  const inner = binaryPlan(forInReceiver(e.right));
+  if (!inner) return null;
+  // Take the left snapshot first, as in ordinary addition. Keep only
+  // its scalar stack slot across the inner check so the shared catch
+  // target never receives a surviving outer operand register.
+  const outer = number(e.left), saved = c.fresh('s');
+  c.ins(saved + ' = stack_alloc 8');
+  c.ins('store ' + saved + '+0, ' + outer.reg + ' as f64');
+  c.dropV(outer);
+  const r = emit(inner);
+  return binaryOp(c, '+', { reg: c.loadFrom(saved, NUM), ty: NUM }, r);
 }
 export function genStmt(c, st) {
   switch (st.type) {
