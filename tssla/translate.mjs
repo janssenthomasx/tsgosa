@@ -22910,6 +22910,74 @@ export function declarePatternOnly(c, pattern, srcTy) {
   return leafTys;
 }
 
+function numericArrayLiteralElement(n) {
+  return !!n && ((n.type === 'Literal' && typeof n.value === 'number')
+    || (n.type === 'UnaryExpression' && (n.operator === '+' || n.operator === '-')
+      && n.argument.type === 'Literal' && typeof n.argument.value === 'number'));
+}
+
+// A local slot can be shared only within a proven non-escaping const group.
+// Limit the roots/aliases to simple declarations in this function's body;
+// an ambiguous name, capture, rebind, field/argument use or other reference
+// escape leaves the entire group on the existing lowering path.
+function localArraySlotBindings(body) {
+  const byName = new Map(), bindingIds = new Set(), groups = [];
+  for (const st of body.body) {
+    if (st.type !== 'VariableDeclaration' || st.kind !== 'const') continue;
+    for (const d of st.declarations) {
+      if (!isId(d.id) || !d.init || byName.has(d.id.name)) continue;
+      const annotation = d.id.typeAnnotation?.typeAnnotation;
+      if (annotation && !(annotation.type === 'TSArrayType' && annotation.elementType.type === 'TSNumberKeyword')) continue;
+      let group = isId(d.init) ? byName.get(d.init.name) : null;
+      if (!group && d.init.type === 'ArrayExpression' && (annotation || d.init.elements.length)
+          && d.init.elements.every(numericArrayLiteralElement)) {
+        group = { decls: [], local: true };
+        groups.push(group);
+      }
+      if (!group) continue;
+      byName.set(d.id.name, group);
+      group.decls.push(d);
+      bindingIds.add(d.id);
+      if (isId(d.init)) bindingIds.add(d.init);
+    }
+  }
+  if (!groups.some(g => g.decls.length > 1)) return null;
+  const localUse = (n, p, gp) => {
+    // Strict comparison of plain identifiers neither leaks nor mutates them.
+    if (p?.type === 'BinaryExpression' && (p.operator === '===' || p.operator === '!==')
+        && isId(p.left) && isId(p.right)) return true;
+    if (p?.type !== 'MemberExpression' || p.object !== n || p.optional) return false;
+    if (gp?.type === 'UpdateExpression' || (gp?.type === 'UnaryExpression' && gp.operator === 'delete')) return false;
+    if (p.computed) {
+      return p.property.type === 'Literal' && Number.isSafeInteger(p.property.value) && p.property.value >= 0
+        && (gp?.left !== p || (gp.type === 'AssignmentExpression' && gp.operator === '=' && numericArrayLiteralElement(gp.right)));
+    }
+    if (isId(p.property, 'length')) return gp?.left !== p;
+    // Literal operands keep a previously evaluated receiver/index from
+    // straddling another growth (and avoid changing argument evaluation).
+    return gp?.type === 'CallExpression' && gp.callee === p && !gp.optional
+      && ['push', 'unshift', 'splice'].includes(memberName(p))
+      && gp.arguments.every(numericArrayLiteralElement);
+  };
+  const scan = (n, p, gp, nested) => {
+    if (!n || typeof n !== 'object') return;
+    if (Array.isArray(n)) { for (const x of n) scan(x, p, gp, nested); return; }
+    if (isId(n)) {
+      const g = byName.get(n.name);
+      if (g && !bindingIds.has(n) && (nested || !localUse(n, p, gp))) g.local = false;
+      return;
+    }
+    nested ||= n.type === 'FunctionDeclaration' || n.type === 'FunctionExpression'
+      || n.type === 'ArrowFunctionExpression' || n.type === 'ClassDeclaration' || n.type === 'ClassExpression';
+    for (const key of Object.keys(n)) {
+      if (key === 'typeAnnotation' || key === 'returnType' || key === 'typeParameters' || key === 'superTypeParameters') continue;
+      scan(n[key], n, p, nested);
+    }
+  };
+  scan(body, null, null, false);
+  return new Set(groups.filter(g => g.local && g.decls.length > 1).flatMap(g => g.decls));
+}
+
 export function genVarDecl(c, st) {
   for (const d of st.declarations) {
     if (d.id.type === 'ArrayPattern' || d.id.type === 'ObjectPattern') {
@@ -22934,7 +23002,16 @@ export function genVarDecl(c, st) {
     const cell = c.capturedNames ? c.capturedNames.has(name) : false;
     let symId = undefined;
     if (d.init && d.init.type === 'CallExpression' && isId(d.init.callee, 'Symbol')) symId = G.symDecls++;
+    const localArray = c.localArraySlotBindings?.has(d) && !cell && ty.k === 'arr' && ty.elem.k === 'num';
+    const source = localArray && isId(d.init) ? c.lookup(d.init.name) : null;
+    if (source?.localArraySlot && sameTy(source.ty, ty)) {
+      // A same-type const identifier read is effect-free. Both names load
+      // the same backing pointer after the existing growth writebacks.
+      c.declare(name, { ...source, name, ty });
+      continue;
+    }
     const info = c.allocVar(name, ty, { cell, symId });
+    if (localArray && d.init.type === 'ArrayExpression') info.localArraySlot = true;
     if (d.init) {
       let v;
       if ((ty.k === 'tup' || ty.k === 'arr') && d.init.type === 'ArrayExpression') v = genArrayLiteral(c, d.init, ty);
@@ -23049,6 +23126,7 @@ export function buildFunction(job) {
     superName: ci ? ci.superName : null, isCtor: fnKind === 'ctor',
   });
   c.capturedNames = capturedNamesOf(c, node && node.body && node.body.type === 'BlockStatement' ? node.body.body : [], []);
+  if (fnKind === 'fn' && node?.body?.type === 'BlockStatement') c.localArraySlotBindings = localArraySlotBindings(node.body);
   // bind params
   fnTy.params.forEach((p, i) => {
     const regs = argRegs[i];
