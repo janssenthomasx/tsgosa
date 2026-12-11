@@ -23912,7 +23912,10 @@ export function buildFunction(job) {
   c.capturedNames = capturedNamesOf(c, node && node.body && node.body.type === 'BlockStatement' ? node.body.body : [], []);
   if (fnKind === 'fn' && node?.type === 'FunctionDeclaration') {
     c.scalarAssignmentEntry = node;
-    if (node.body?.type === 'BlockStatement') c.localFixedRecordAliasPairs = localFixedRecordAliasPairs(node.body);
+    if (node.body?.type === 'BlockStatement') {
+      c.localFixedRecordAliasPairs = localFixedRecordAliasPairs(node.body);
+      c.staticForInPlans = namedStaticForInPlans(c, job, node);
+    }
   }
   if (fnKind === 'fn' && node?.body?.type === 'BlockStatement') c.localArraySlotBindings = localArraySlotBindings(node.body);
   // bind params
@@ -24325,12 +24328,12 @@ function forInConstTarget(st) {
     ((n.type === 'AssignmentExpression' || n.type === 'ForInStatement') && isId(n.left, name))
     || (n.type === 'UpdateExpression' && isId(n.argument, name)));
 }
-function standaloneForInPlans(program) {
+function closedStaticForInPlans(region) {
   let hasForIn = false;
-  for (const n of walk(program)) if (n.type === 'ForInStatement') { hasForIn = true; break; }
+  for (const n of walk(region)) if (n.type === 'ForInStatement') { hasForIn = true; break; }
   if (!hasForIn) return null;
-  const current = [...walk(program)];
-  // In this closed file, ordinary scalar effects and the genuine console.log
+  const current = [...walk(region)];
+  // In this closed region, ordinary scalar effects and the genuine console.log
   // are allowed; property effects, implicit iterator calls, external code
   // loading and closures cannot provide inherited keys or escape the record.
   const logObjects = new Set(), logMembers = new Set();
@@ -24359,7 +24362,7 @@ function standaloneForInPlans(program) {
       || (n.type === 'MemberExpression' && !logMembers.has(n)))) return null;
 
   const records = new Map(), plans = new Map(), originPlans = [];
-  program.body.forEach((st, ix) => {
+  region.body.forEach((st, ix) => {
     if (st.type !== 'VariableDeclaration' || st.kind !== 'const') return;
     for (const d of st.declarations) {
       const keys = forInOwnKeys(d.init);
@@ -24367,7 +24370,7 @@ function standaloneForInPlans(program) {
       records.set(d.id.name, { ix, keys, closed: true, uses: new Set([d.id]) });
     }
   });
-  program.body.forEach((st, ix) => {
+  region.body.forEach((st, ix) => {
     for (const n of walk(st)) {
       if (n.type !== 'ForInStatement' || !forInConstTarget(n)) continue;
       const recv = forInReceiver(n.right);
@@ -24383,6 +24386,51 @@ function standaloneForInPlans(program) {
   }
   for (const [loop, home] of originPlans) if (home.closed) plans.set(loop, home.keys);
   return plans.size ? plans : null;
+}
+
+// A whole-file envelope extends the closed region to one private named
+// function. The only external inputs are literal primitive arguments; no
+// other runtime declarations or calls can change its prototypes or expose
+// its records. The original body proof and loop emitter are reused.
+function namedStaticForInPlans(c, job, node) {
+  const fd = job.fd, name = node.id?.name;
+  if (G.files.size !== 1 || !name || c.captures.size || node.async || node.generator || node.declare
+      || fd.nsInfo || fd.typeParams.length || fd.sigs.length !== 1
+      || ['console', 'undefined', 'Date', 'parseInt', 'parseFloat', 'isNaN', 'isFinite',
+        'encodeURIComponent', 'decodeURIComponent', 'String', 'Number', 'Boolean', 'Symbol', 'Array'].includes(name)) return null;
+  const keywords = { TSNumberKeyword: 'num', TSStringKeyword: 'str', TSBooleanKeyword: 'bool', TSVoidKeyword: 'void' };
+  const ret = keywords[node.returnType?.typeAnnotation?.type], params = job.fnTy.params;
+  if (!ret || ret !== job.fnTy.ret.k || params.length !== node.params.length) return null;
+  const names = new Set();
+  for (const [i, p] of node.params.entries()) {
+    const kind = keywords[p.typeAnnotation?.typeAnnotation?.type];
+    if (!isId(p) || p.optional || !kind || kind === 'void' || kind !== params[i].ty.k
+        || ['console', 'undefined', 'this'].includes(p.name) || names.has(p.name)) return null;
+    names.add(p.name);
+  }
+  const direct = e => {
+    const call = forInReceiver(e);
+    return call?.type === 'CallExpression' && !call.optional && !call.typeArguments && !call.typeParameters
+      && isId(call.callee, name) && call.arguments.length === params.length
+      && call.arguments.every((arg, i) => localArrayLiteralElement(arg, params[i].ty.k));
+  };
+  const printResult = e => {
+    const call = forInReceiver(e), m = call?.callee;
+    return ret !== 'void' && call?.type === 'CallExpression' && !call.optional
+      && !call.typeArguments && !call.typeParameters && call.arguments.length === 1
+      && m?.type === 'MemberExpression' && !m.optional && !m.computed
+      && isId(m.object, 'console') && isId(m.property, 'log') && direct(call.arguments[0]);
+  };
+  let declared = false, called = false;
+  for (const st of job.fc.program.body) {
+    if (st === node) { declared = true; continue; }
+    if (['EmptyStatement', 'TSTypeAliasDeclaration', 'TSInterfaceDeclaration'].includes(st.type)
+        || (st.type === 'ExportNamedDeclaration' && !st.declaration && !st.source && !st.specifiers.length)
+        || (st.type === 'ExpressionStatement' && st.directive === 'use strict')) continue;
+    if (st.type !== 'ExpressionStatement' || (!direct(st.expression) && !printResult(st.expression))) return null;
+    called = true;
+  }
+  return declared && called ? closedStaticForInPlans(node.body) : null;
 }
 export function genMain(entryFc) {
   const fn = new Fn('main', [], 'i32');
@@ -24474,7 +24522,7 @@ export function genMain(entryFc) {
     const c2 = fileCtx(fc, fn);
     if (G.files.size === 1 && fc === entryFc) {
       c2.mainArrayAliases = mainArrayAliasSlots(fc);
-      c2.staticForInPlans = standaloneForInPlans(fc.program);
+      c2.staticForInPlans = closedStaticForInPlans(fc.program);
     }
     genSegment(c2, fc.program.body, 'mod:' + fc.prefix + ':', null);
   }
