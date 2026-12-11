@@ -22752,12 +22752,30 @@ function plainStringForOfBinding(st) {
   for (const ref of walk(st.right)) if (isId(ref, d.id.name)) return null;
   return nestedCallableNames({ body: st.body, params: [] }).has(d.id.name) ? null : d.id.name;
 }
-function genScalarStringForOf(c, st, iter, name) {
-  // Evaluate (and if needed unwind) before opening the lexical binding.
-  // The captured value, not the expression, supplies every iteration.
+function existingStringForOfTarget(c, st) {
+  const owner = c.scalarAssignmentEntry, target = st.left;
+  // Keep newly admitted exception edges out of enclosing control regions
+  // that may still carry temporary iterator registers.
+  if (!owner || owner.async || owner.generator || owner.typeParameters?.params.length
+      || st.await || !isId(target) || target.name === 'undefined' || c.loops.length) return null;
+  const slot = c.lookup(target.name);
+  if (!slot?.mutableScalarLocal || slot.ty.k !== 'str' || slot.cell || slot.rtKey || slot.narrowOrig)
+    return null;
+  c.stringForOfParameterNames ||= (() => {
+    const names = new Set();
+    for (const p of owner.params) collectParamNames(p, names);
+    return names;
+  })();
+  if (c.stringForOfParameterNames.has(target.name)) return null;
+  c.scalarAssignmentNestedNames ||= nestedCallableNames(owner);
+  return c.scalarAssignmentNestedNames.has(target.name) ? null : slot;
+}
+function genScalarStringForOf(c, st, iter, name, existing = null) {
+  // The receiver was evaluated once. Unwind before entering the loop,
+  // and keep the saved value even when the target is also its source.
   excRouteIfThrown(c, iter);
   c.pushScope();
-  const elem = c.allocVar(name, STR, {});
+  const elem = existing || c.allocVar(name, STR, {});
   const saved = c.fresh('s'), cursor = c.fresh('s');
   c.ins(saved + ' = stack_alloc 8');
   c.ins(cursor + ' = stack_alloc 8');
@@ -23113,8 +23131,10 @@ export function genStmt(c, st) {
     case 'ForOfStatement': {
       let iter = genExpr(c, st.right);
       const scalarBinding = iter.ty.k === 'str' ? plainStringForOfBinding(st) : null;
-      if (scalarBinding !== null) {
-        genScalarStringForOf(c, st, iter, scalarBinding);
+      const stringTarget = iter.ty.k === 'str' && scalarBinding === null
+        ? existingStringForOfTarget(c, st) : null;
+      if (scalarBinding !== null || stringTarget) {
+        genScalarStringForOf(c, st, iter, scalarBinding, stringTarget);
         return;
       }
       // (typed-oob) Index reads return opt(elem): for-of over ms[i]

@@ -20,6 +20,9 @@ protocols, or async iteration. It does not change the string
 representation: lone UTF-16 surrogates aren't faithfully stored, and
 other indexing/length APIs are not covered by this change.
 
+See the [separate existing-local target profile](../existing-string-for-of/README.md)
+for the restricted assignment form.
+
 Run with the pinned tools from the [strict profile](../strict-profile/README.md):
 
 ~~~sh
