@@ -13512,6 +13512,7 @@ export function genBinary(c, e) {
   }
   if (l.ty.k === 'any' || r.ty.k === 'any') throw unsupported('ANY_ESCAPE', 'binary ' + op + ' on any/unknown (6-7)');
   if (l.ty.k === 'union' || r.ty.k === 'union') throw unsupported('UNION_OP', 'binary ' + op + ' on union value');
+  if (op === '>>>' && l.ty.k === 'num' && r.ty.k === 'num') return unsignedNumericShift(c, l, r);
   if (l.ty.k === 'opt') { if (l.present) c.ins('!' + l.present); l = { reg: l.reg, ty: l.ty.inner }; }
   if (r.ty.k === 'opt') { if (r.present) c.ins('!' + r.present); r = { reg: r.reg, ty: r.ty.inner }; }
   return binaryOp(c, op, l, r);
@@ -13610,6 +13611,51 @@ export function optEq(c, l, r, negate) {
   c.ins(out + ' = load ' + resSlot + '+0 as i64');
   if (negate) { const n = c.fresh('r'); c.ins(n + ' = eq ' + out + ', 0'); c.ins('!' + out); out = n; const z = c.fresh('r'); c.ins(z + ' = zext ' + out + ' as i64'); c.ins('!' + out); out = z; }
   return { reg: out, ty: BOOL };
+}
+// ECMAScript ToUint32 for an already evaluated Number. At magnitude
+// 2**84 and above, every finite binary64 value is a multiple of 2**32.
+// An ordered range check also excludes NaN and the infinities before
+// either float-to-integer conversion.
+function numericUint32Word(c, v) {
+  const lo = c.constF64(-(2 ** 84)), hi = c.constF64(2 ** 84);
+  const g = c.fresh('r'), l = c.fresh('r'), bounded = c.fresh('r');
+  c.ins(g + ' = fcmp_gt ' + v.reg + ', ' + lo); c.ins('!' + lo);
+  c.ins(l + ' = fcmp_lt ' + v.reg + ', ' + hi); c.ins('!' + hi);
+  c.ins(bounded + ' = and ' + g + ', ' + l); c.ins('!' + g); c.ins('!' + l);
+  const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
+  const Lin = c.newLabel('U32_IN'), Lzero = c.newLabel('U32_ZERO'), Lend = c.newLabel('U32_END');
+  c.fn.br(bounded, Lin, Lzero);
+  c.fn.block(Lzero);
+  c.dropV(v);
+  c.ins('store ' + slot + '+0, 0 as u64');
+  c.fn.jmp(Lend);
+  c.fn.block(Lin);
+  // Divide by a power of two, truncate the <2**52 quotient, then
+  // subtract its exact multiple. The remainder is bounded by 2**32;
+  // truncating it gives the low signed word, then reduce modulo 2**32.
+  const base = c.constF64(2 ** 32);
+  const q = c.fresh('r'), qi = c.fresh('r'), qf = c.fresh('r'), high = c.fresh('r');
+  c.ins(q + ' = fdiv ' + v.reg + ', ' + base);
+  c.ins(qi + ' = fptosi ' + q + ' as i64'); c.ins('!' + q);
+  c.ins(qf + ' = sitofp ' + qi + ' as f64'); c.ins('!' + qi);
+  c.ins(high + ' = fmul ' + qf + ', ' + base); c.ins('!' + qf); c.ins('!' + base);
+  const rem = c.fresh('r'), ri = c.fresh('r'), low = c.fresh('r');
+  c.ins(rem + ' = fsub ' + v.reg + ', ' + high); c.ins('!' + high); c.dropV(v);
+  c.ins(ri + ' = fptosi ' + rem + ' as i64'); c.ins('!' + rem);
+  c.ins(low + ' = and ' + ri + ', 4294967295'); c.ins('!' + ri);
+  c.ins('store ' + slot + '+0, ' + low + ' as u64'); c.ins('!' + low);
+  c.fn.jmp(Lend);
+  c.fn.block(Lend);
+  const word = c.fresh('r'); c.ins(word + ' = load ' + slot + '+0 as u64');
+  return word;
+}
+function unsignedNumericShift(c, l, r) {
+  const value = numericUint32Word(c, l), distance = numericUint32Word(c, r);
+  const amount = c.fresh('r'), shifted = c.fresh('r'), out = c.fresh('r');
+  c.ins(amount + ' = and ' + distance + ', 31'); c.ins('!' + distance);
+  c.ins(shifted + ' = lshr ' + value + ', ' + amount); c.ins('!' + value); c.ins('!' + amount);
+  c.ins(out + ' = sitofp ' + shifted + ' as f64'); c.ins('!' + shifted);
+  return { reg: out, ty: NUM };
 }
 export function binaryOp(c, op, l, r) {
   // (typed-oob) Index reads return opt(elem); compound-assign reaches
@@ -15034,6 +15080,19 @@ function genScopedLogicalAssign(c, e) {
   if (pslot) { out.present = c.fresh('r'); c.ins(out.present + ' = load ' + pslot + '+0 as i64'); }
   return out;
 }
+function stableUnsignedShiftLocal(c, left) {
+  const owner = c.scalarAssignmentEntry;
+  if (!owner || owner.async || owner.generator || owner.typeParameters?.params.length || !isId(left)) return false;
+  const info = c.lookup(left.name);
+  if (!info?.mutableScalarLocal || info.ty.k !== 'num' || info.cell || info.rtKey || info.narrowOrig) return false;
+  c.unsignedShiftParameterNames ||= (() => {
+    const names = new Set();
+    for (const p of owner.params) collectParamNames(p, names);
+    return names;
+  })();
+  c.scalarAssignmentNestedNames ||= nestedCallableNames(owner);
+  return !c.unsignedShiftParameterNames.has(left.name) && !c.scalarAssignmentNestedNames.has(left.name);
+}
 export function genAssign(c, e) {
   if (e.operator === '??=' || e.operator === '&&=' || e.operator === '||=') return genScopedLogicalAssign(c, e);
   if ((e.left.type === 'ArrayPattern' || e.left.type === 'ObjectPattern') && e.operator === '=') {
@@ -15086,9 +15145,11 @@ export function genAssign(c, e) {
     return out;
   }
   const op = e.operator.slice(0, -1);
+  const shiftLocal = op === '>>>' && stableUnsignedShiftLocal(c, e.left);
   const cur = t.read();
   const r = genExpr(c, e.right);
-  const nv = binaryOp(c, op, cur, r);
+  const nv = shiftLocal && cur.ty.k === 'num' && r.ty.k === 'num'
+    ? unsignedNumericShift(c, cur, r) : binaryOp(c, op, cur, r);
   excRouteIfThrown(c, nv);
   const idxOut = t.isIndex ? dupValue(c, nv) : null;
   t.write(nv);
