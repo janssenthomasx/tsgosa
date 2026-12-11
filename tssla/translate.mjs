@@ -858,7 +858,8 @@ export function paramFromNode(p, fc, tps) {
   // the def machinery; any stays unwrapped so x?: any keeps the loud
   // ANY_ESCAPE boundary on ===.
   if (node.optional && !def && !rest && ty.k !== 'opt' && ty.k !== 'any') ty = optT(ty);
-  return { name, ty, opt: !!(node.optional || def), def, rest, restArr };
+  return { name, ty, opt: !!(node.optional || def), def, rest, restArr,
+    ...(p === node && (node.type === 'ArrayPattern' || node.type === 'ObjectPattern') ? { bindingPattern: node } : {}) };
 }
 function resolveTypeRef(tn, fc, tps) {
   const name = tn.typeName && tn.typeName.type === 'Identifier' ? tn.typeName.name : null;
@@ -12308,6 +12309,9 @@ export function ensureDeclFunction(fd, typeEnv) {
     saName += '__' + G.instKey(key);
   }
   const ft = fnTypeOfFd(fd, typeEnv);
+  if (!hasTp && fd.impl?.node.type === 'FunctionDeclaration') {
+    ft.params = ft.params.map(p => p.bindingPattern ? { ...p, flatBindings: flatParameterBindings(p) } : p);
+  }
   return ensureJob({ kind: 'fn', saName, fd, fc: fd.fc, fnTy: ft, typeEnv: typeEnv || {} });
 }
 export function ensureMethod(ci, md, typeEnv) {
@@ -12740,6 +12744,9 @@ export function loadCapture(c, cap) {
 }
 export function fnValueOfDecl(c, fd, typeEnv) {
   const info = ensureDeclFunction(fd, typeEnv);
+  if (info.fnTy.params.some(p => p.flatBindings)) {
+    throw unsupported('PARAM_PATTERN', 'destructured parameter requires a direct named call');
+  }
   const vtName = ensureVtConst(info.saName);
   const fv = c.fresh('r');
   c.ins(fv + ' = alloc 24');
@@ -15610,7 +15617,10 @@ export function spreadIntoFrom(c, arrSlot, srcVal, elemTy, fromIdx) {
   c.ins('!' + i);
 }
 export function evalArgs(c, fnTy, argNodes) {
-  if (argNodes.some(a => a && a.type === 'SpreadElement')) return evalArgsSpread(c, fnTy, argNodes);
+  if (argNodes.some(a => a && a.type === 'SpreadElement')) {
+    if (fnTy.params.some(p => p.flatBindings)) throw unsupported('PARAM_PATTERN', 'spread into a destructured parameter');
+    return evalArgsSpread(c, fnTy, argNodes);
+  }
   const out = []; // per param: [regs]
   const extra = [];
   const params = fnTy.params;
@@ -15645,8 +15655,9 @@ export function evalArgs(c, fnTy, argNodes) {
         if (st.k === 'arr' && st.elem.k === 'any') v = genArrayLiteral(c, argNodes[i], p.ty);
         else v = genExpr(c, argNodes[i]);
       } else v = genExpr(c, argNodes[i]);
-      out.push(coerceArg(c, v, p));
+      out.push(p.flatBindings ? flatParameterArg(c, v, p, argNodes[i]) : coerceArg(c, v, p));
     } else {
+      if (p.flatBindings) throw unsupported('PARAM_PATTERN', 'missing destructured argument');
       out.push(sentinelArg(c, p));
     }
   }
@@ -15657,6 +15668,66 @@ export function evalArgs(c, fnTy, argNodes) {
     }
   }
   return { out, extra };
+}
+function plainParameterScalar(ty) {
+  if (ty?.k === 'opt') ty = ty.inner;
+  return ['num', 'bool', 'str'].includes(ty?.k === 'lit' ? ty.base?.k : ty?.k);
+}
+function plainParameterRecord(ty) {
+  return ty.k === 'obj' && ty.fields.every(f => f.symId == null && (!f.kind || f.kind === 'data')
+    && plainParameterScalar(f.ty));
+}
+function flatParameterBindings(p) {
+  const pat = p.bindingPattern;
+  if (!pat.typeAnnotation) return null;
+  const bindings = [];
+  if (pat.type === 'ArrayPattern' && p.ty.k === 'arr' && plainParameterScalar(p.ty.elem)) {
+    for (const [index, el] of pat.elements.entries()) {
+      if (!el) continue;
+      if (el.type !== 'Identifier') return null;
+      bindings.push({ name: el.name, index });
+    }
+  } else if (pat.type === 'ObjectPattern' && plainParameterRecord(p.ty)) {
+    for (const prop of pat.properties) {
+      if (prop.type !== 'Property' || prop.computed || prop.value.type !== 'Identifier') return null;
+      const key = prop.key.type === 'Identifier' ? prop.key.name
+        : prop.key.type === 'Literal' && ['string', 'number'].includes(typeof prop.key.value) ? String(prop.key.value) : null;
+      if (key === null || findField(p.ty.fields, key) < 0) return null;
+      bindings.push({ name: prop.value.name, key });
+    }
+  }
+  return bindings.length ? bindings : null;
+}
+function flatParameterArg(c, v, p, arg) {
+  const t = p.ty;
+  if (t.k === 'arr' && v.ty.k === 'arr') {
+    if (typeKey(v.ty.elem) === typeKey(t.elem)) return [v.reg];
+    if (arg.type === 'ArrayExpression' && plainParameterScalar(v.ty.elem)) return coerceArg(c, v, p);
+  }
+  if (t.k === 'obj' && plainParameterRecord(v.ty)) {
+    const fs = v.ty.fields;
+    if (fs.length === t.fields.length && t.fields.every((f, i) => f.name === fs[i].name
+      && fieldIsOpt(f) === fieldIsOpt(fs[i]) && scalarKind(fieldInner(f)) === scalarKind(fieldInner(fs[i])))) return [v.reg];
+    if (arg.type === 'ObjectExpression' && v.plainRecord) return coerceArg(c, v, p);
+  }
+  // Copying an existing argument here would snapshot it before later
+  // arguments run, not at the destructuring step in the callee.
+  throw unsupported('PARAM_PATTERN', 'destructured argument needs the declared data layout or a fresh literal');
+}
+function flatParameterCaptures(node, params) {
+  const leaves = new Set(params.flatMap(p => (p.flatBindings || []).map(b => b.name)));
+  if (!leaves.size) return false;
+  // Optional scalar bindings keep a separate presence slot. Until that
+  // carrier is proven across capture boundaries, don't make such a leaf
+  // a closure capture (conservatively reject references by name).
+  for (const root of [node.body, ...params.map(p => p.def)]) {
+    for (const fn of walk(root)) {
+      if (['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression', 'ObjectMethod'].includes(fn.type)) {
+        for (const n of walk(fn)) if (isId(n) && leaves.has(n.name)) return true;
+      }
+    }
+  }
+  return false;
 }
 export function coerceArg(c, v, p) {
   if (p.ty.k === 'opt') {
@@ -23279,12 +23350,20 @@ export function buildFunction(job) {
   }
   // validate params
   const rawParams = node ? (node.params || []) : [];
+  let paramIndex = 0;
   for (const p of rawParams) {
     let q = p;
     if (q.type === 'AssignmentPattern') q = q.left;
     if (q.type === 'RestElement') q = q.argument;
     if (q.type === 'TSParameterProperty') q = q.parameter;
-    if (q.type !== 'Identifier') throw unsupported('PARAM_PATTERN', 'destructured parameter');
+    if (isId(q, 'this')) continue; // TS this parameter has no argument register.
+    if (q.type !== 'Identifier' && !fnTy.params[paramIndex]?.flatBindings) {
+      throw unsupported('PARAM_PATTERN', 'destructured parameter');
+    }
+    paramIndex++;
+  }
+  if (flatParameterCaptures(node, fnTy.params)) {
+    throw unsupported('PARAM_PATTERN', 'destructured parameter binding captured by a nested function');
   }
   const saParams = ['rt: ptr', 'env: ptr', 'self: ptr'];
   const argRegs = [];
@@ -23307,6 +23386,19 @@ export function buildFunction(job) {
   // bind params
   fnTy.params.forEach((p, i) => {
     const regs = argRegs[i];
+    if (p.flatBindings) {
+      const src = { reg: regs[0], ty: p.ty };
+      for (const b of p.flatBindings) {
+        // Array reads preserve bounds/hole absence and optional field reads
+        // preserve the stored presence word. Neither changes the argument ABI.
+        const v = b.index !== undefined
+          ? arrIndexRead(c, src, src.ty, { reg: c.constF64(b.index), ty: NUM })
+          : extractField(c, src, b.key);
+        c.storeVar(c.allocVar(b.name, v.ty), v);
+      }
+      c.dropV(src);
+      return;
+    }
     const info = c.allocVar(p.name, p.ty, { cell: c.capturedNames.has(p.name) });
     if (p.ty.k === 'opt') {
       c.ins('store ' + info.slot + '+0, ' + regs[0] + ' as ' + saTy(p.ty.inner));
