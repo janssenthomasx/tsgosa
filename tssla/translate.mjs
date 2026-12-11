@@ -458,8 +458,8 @@ export function findField(fields, name) {
   return -1;
 }
 
-// ---------------- module state ----------------
-export const G = {
+// ---------------- active compilation state ----------------
+const createCompilationState = () => ({
   files: new Map(),        // abs path -> {program, dir, prefix, decls}
   order: [],               // file keys in load order (imports first)
   consts: [],              // @const lines
@@ -469,16 +469,23 @@ export const G = {
   funcs: [],               // emitted SA function texts
   fnQueue: [],             // pending codegen jobs
   classes: new Map(),      // name -> class info
+  classInsts: new Map(),   // instKey -> {ci, tenv}
   enums: new Map(),        // name -> {members:[{name,value}], file}
   ifaces: new Map(),       // name -> type (obj/fn/union...) with file scope for resolution
   aliases: new Map(),
   functions: new Map(),    // saName -> fn info
+  rtVars: new Map(),       // key -> {ty, initNode, fc, name, key}
   anonN: 0,
   strLits: [],             // [{key, bytes}] materialized in rt
   symDecls: 0,
   dictEnabled: false, // (objfield) set when a Record<string, V> resolves to a dict
   setEnabled: false, // (prim_set) set when a Set<T> resolves (type or new Set)
-};
+  instKey(s) {
+    let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
+    return 'i' + (h >>> 0).toString(36);
+  },
+});
+export let G = createCompilationState();
 export function rtSlot(key, comment) {
   if (G.rtIndex.has(key)) return G.rtIndex.get(key);
   const i = G.rtSlots.length; G.rtSlots.push({ key, comment: comment || '' }); G.rtIndex.set(key, i); return i;
@@ -12294,12 +12301,6 @@ export function ensureCtor(ci, typeEnv) {
   if (typeEnv && Object.keys(typeEnv).length) saName += '__' + G.instKey(Object.values(typeEnv).map(x => typeKey(x)).join(','));
   return ensureJob({ kind: 'ctor', saName, ci, fc: ci.fc, fnTy: fnT([], VOID), clsName: ci.name, typeEnv: typeEnv || {} });
 }
-G.instKey = function (s) {
-  let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
-  return 'i' + (h >>> 0).toString(36);
-};
-G.rtVars = new Map(); // key -> {ty, initNode, fc, name, key}
-
 // ---------------- capture analysis ----------------
 export function analyzeCaptures(c, fnNode, bodyStmts) {
   // returns {captures: Map name->{ty, cell, symId}, usesThis: bool}
@@ -20437,7 +20438,6 @@ export function substFnTy(ft, tenv) {
   if (!tenv || !Object.keys(tenv).length) return ft;
   return fnT(ft.params.map(p => ({ ...p, ty: substType(p.ty, tenv) })), substType(ft.ret, tenv));
 }
-G.classInsts = new Map(); // instKey -> {ci, tenv}
 export function genObjectLiteral(c, e, hintObjTy) {
   let shape = literalShape(c, e);
   if (hintObjTy && hintObjTy.k === 'obj' && hintObjTy.fields.length === shape.fields.length) {
@@ -23314,9 +23314,12 @@ export function genSegment(c, stmts, keyPrefix, nsQn) {
 }
 export function translate(entryPath) {
   if (!__bridge) throw new Reject('BRIDGE_UNAVAILABLE', 'tssla_bridge.node could not be loaded' + (__bridgeErr ? ': ' + (__bridgeErr.message || __bridgeErr) : '') + ' -- refusing to run without the bridge (no silent fallback to hand-rolled typing)');
+  // translate() is synchronous: start every entry with fresh files,
+  // declarations, jobs, literal tables and generated code, even after a
+  // rejected input. Helpers see the live state for this invocation.
+  bridgeCloseAllSessions();
+  G = createCompilationState();
   try {
-  G.dictEnabled = false; // (objfield) reset before loadFile: resolveTypeNode sets it during collection
-  G.setEnabled = false; // (prim_set) reset before loadFile: resolveTypeNode/genNew set it
   const entryFc = loadFile(path.resolve(entryPath));
   // (hashmap) Forward class references in field annotations read as ANY at
   // registration time (mapper M7); re-resolve them now that every class is
