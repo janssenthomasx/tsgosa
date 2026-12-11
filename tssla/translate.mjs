@@ -13512,7 +13512,9 @@ export function genBinary(c, e) {
   }
   if (l.ty.k === 'any' || r.ty.k === 'any') throw unsupported('ANY_ESCAPE', 'binary ' + op + ' on any/unknown (6-7)');
   if (l.ty.k === 'union' || r.ty.k === 'union') throw unsupported('UNION_OP', 'binary ' + op + ' on union value');
-  if (op === '>>>' && l.ty.k === 'num' && r.ty.k === 'num') return unsignedNumericShift(c, l, r);
+  if ((op === '>>' || op === '>>>') && l.ty.k === 'num' && r.ty.k === 'num') {
+    return numericRightShift(c, op, l, r);
+  }
   if (l.ty.k === 'opt') { if (l.present) c.ins('!' + l.present); l = { reg: l.reg, ty: l.ty.inner }; }
   if (r.ty.k === 'opt') { if (r.present) c.ins('!' + r.present); r = { reg: r.reg, ty: r.ty.inner }; }
   return binaryOp(c, op, l, r);
@@ -13649,11 +13651,22 @@ function numericUint32Word(c, v) {
   const word = c.fresh('r'); c.ins(word + ' = load ' + slot + '+0 as u64');
   return word;
 }
-function unsignedNumericShift(c, l, r) {
-  const value = numericUint32Word(c, l), distance = numericUint32Word(c, r);
+function numericRightShift(c, op, l, r) {
+  const word = numericUint32Word(c, l), distance = numericUint32Word(c, r);
+  const signed = op === '>>';
+  let value = word;
+  if (signed) {
+    // ToInt32 interprets the same low word as signed. Recover its
+    // sign bit before arithmetic shifting the 64-bit SA register.
+    const low = c.fresh('r');
+    value = c.fresh('r');
+    c.ins(low + ' = trunc ' + word + ' as i32'); c.ins('!' + word);
+    c.ins(value + ' = sext ' + low + ' as i64'); c.ins('!' + low);
+  }
   const amount = c.fresh('r'), shifted = c.fresh('r'), out = c.fresh('r');
   c.ins(amount + ' = and ' + distance + ', 31'); c.ins('!' + distance);
-  c.ins(shifted + ' = lshr ' + value + ', ' + amount); c.ins('!' + value); c.ins('!' + amount);
+  c.ins(shifted + (signed ? ' = ashr ' : ' = lshr ') + value + ', ' + amount);
+  c.ins('!' + value); c.ins('!' + amount);
   c.ins(out + ' = sitofp ' + shifted + ' as f64'); c.ins('!' + shifted);
   return { reg: out, ty: NUM };
 }
@@ -15080,18 +15093,18 @@ function genScopedLogicalAssign(c, e) {
   if (pslot) { out.present = c.fresh('r'); c.ins(out.present + ' = load ' + pslot + '+0 as i64'); }
   return out;
 }
-function stableUnsignedShiftLocal(c, left) {
+function stableNumericRightShiftLocal(c, left) {
   const owner = c.scalarAssignmentEntry;
   if (!owner || owner.async || owner.generator || owner.typeParameters?.params.length || !isId(left)) return false;
   const info = c.lookup(left.name);
   if (!info?.mutableScalarLocal || info.ty.k !== 'num' || info.cell || info.rtKey || info.narrowOrig) return false;
-  c.unsignedShiftParameterNames ||= (() => {
+  c.rightShiftParameterNames ||= (() => {
     const names = new Set();
     for (const p of owner.params) collectParamNames(p, names);
     return names;
   })();
   c.scalarAssignmentNestedNames ||= nestedCallableNames(owner);
-  return !c.unsignedShiftParameterNames.has(left.name) && !c.scalarAssignmentNestedNames.has(left.name);
+  return !c.rightShiftParameterNames.has(left.name) && !c.scalarAssignmentNestedNames.has(left.name);
 }
 export function genAssign(c, e) {
   if (e.operator === '??=' || e.operator === '&&=' || e.operator === '||=') return genScopedLogicalAssign(c, e);
@@ -15145,11 +15158,11 @@ export function genAssign(c, e) {
     return out;
   }
   const op = e.operator.slice(0, -1);
-  const shiftLocal = op === '>>>' && stableUnsignedShiftLocal(c, e.left);
+  const shiftLocal = (op === '>>' || op === '>>>') && stableNumericRightShiftLocal(c, e.left);
   const cur = t.read();
   const r = genExpr(c, e.right);
   const nv = shiftLocal && cur.ty.k === 'num' && r.ty.k === 'num'
-    ? unsignedNumericShift(c, cur, r) : binaryOp(c, op, cur, r);
+    ? numericRightShift(c, op, cur, r) : binaryOp(c, op, cur, r);
   excRouteIfThrown(c, nv);
   const idxOut = t.isIndex ? dupValue(c, nv) : null;
   t.write(nv);
