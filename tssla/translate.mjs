@@ -10003,16 +10003,22 @@ export class Ctx {
       this.ins(p + ' = load ' + info.pslot + '+0 as i64');
       return { reg: v, ty: info.ty, present: p };
     }
-    return { reg: v, ty: info.ty };
+    return { reg: v, ty: info.ty, displayLayout: info.displayLayout };
   }
   loadFrom(baseReg, ty) {
     const v = this.fresh('r');
     this.ins(v + ' = load ' + baseReg + '+0 as ' + saTyVal(ty));
     return v;
   }
-  storeVar(info, val) {
+  storeVar(info, val, rememberDisplayLayout = false) {
     if (info.rtKey) { rtVarStore(this, info.rtKey, val); return; }
+    if (info.displayLayout) throw unsupported('CONST_ASSIGN', 'cannot reassign const ' + info.name);
     val = this.coerce(val, info.ty);
+    // Layout evidence accompanies a value only within this compilation.
+    // Never attach it to mutable/captured storage or to the any box ABI.
+    if (rememberDisplayLayout && !info.cell && info.ty.k === 'any') {
+      info.displayLayout = val.displayLayout;
+    }
     if (info.cell) {
       const c = this.fresh('r');
       this.ins(c + ' = load ' + info.slot + '+0 as ptr');
@@ -10145,7 +10151,8 @@ export class Ctx {
       // register, losing present (opt -> any TRAP/SILENT). Dispatch on
       // present. (opt-null-flavor) present is tristate, so the absent
       // branch boxes the null tag for present=2, undefined for 0.
-      if (!val.present) return { reg: this.boxAny({ reg: val.reg, ty: val.ty.inner }), ty: ANY };
+      const displayLayout = compositeDisplayLayout({ ty: val.ty.inner });
+      if (!val.present) return { reg: this.boxAny({ reg: val.reg, ty: val.ty.inner }), ty: ANY, displayLayout };
       const slot = this.fresh('s'); this.ins(slot + ' = stack_alloc 8');
       const has = this.fresh('r'); this.ins(has + ' = eq ' + val.present + ', 1');
       const Lt = this.newLabel('OAT'), Lf = this.newLabel('OAF'), Le = this.newLabel('OAE');
@@ -10170,9 +10177,11 @@ export class Ctx {
       this.fn.jmp(Le);
       this.fn.block(Le);
       const out = this.fresh('r'); this.ins(out + ' = load ' + slot + '+0 as ptr');
-      return { reg: out, ty: ANY };
+      return { reg: out, ty: ANY, displayLayout };
     }
-    if (t.k === 'any' && val.ty.k !== 'any') return { reg: this.boxAny(val), ty: ANY };
+    if (t.k === 'any' && val.ty.k !== 'any') {
+      return { reg: this.boxAny(val), ty: ANY, displayLayout: compositeDisplayLayout(val) };
+    }
     // (pidx-census) any into a union: if no member is any, the value cannot
     // be placed in the {idx, payload} box without a runtime tag dispatch the
     // translator does not implement - the generic unbox below would load the
@@ -11822,7 +11831,7 @@ export class Ctx {
         throw unsupported('TOSTRING', 'String() of ' + val.ty.k);
     }
   }
-  anyToStr(val) {
+  anyToStr(val, inspect = false) {
     const resSlot = this.fresh('s'); this.ins(resSlot + ' = stack_alloc 8');
     const tag = this.fresh('r');
     this.ins(tag + ' = load ' + val.reg + '+0 as i64');
@@ -11835,6 +11844,7 @@ export class Ctx {
       { tag: 0, ty: NUM }, { tag: 1, ty: STR }, { tag: 2, ty: BOOL },
       { tag: 3, ty: NULLT }, { tag: 4, ty: UNDEF },
     ];
+    if (val.displayLayout) cases.push({ tag: val.displayLayout.tag, ty: val.displayLayout.ty, display: true });
     const chkLabels = cases.map(() => this.newLabel('TSC'));
     const doLabels = cases.map(() => this.newLabel('TSDO'));
     for (let i = 0; i < cases.length; i++) {
@@ -11844,7 +11854,11 @@ export class Ctx {
       this.ins(eq + ' = eq ' + tag + ', ' + cs.tag);
       this.fn.br(eq, doLabels[i], i + 1 < cases.length ? chkLabels[i + 1] : Lfall);
       this.fn.block(doLabels[i]);
-      if (cs.ty.k === 'num') {
+      if (cs.display) {
+        const pv = this.fresh('r'); this.ins(pv + ' = bitcast ' + pay + ' as ptr'); this.ins('!' + pay);
+        const sv = flatCompositeDisplay(this, { reg: pv, ty: cs.ty }, inspect);
+        this.ins('store ' + resSlot + '+0, ' + sv.reg + ' as ptr'); this.ins('!' + sv.reg);
+      } else if (cs.ty.k === 'num') {
         const pv = this.fresh('r');
         this.ins(pv + ' = bitcast ' + pay + ' as f64');
         this.ins('!' + pay);
@@ -11870,6 +11884,19 @@ export class Ctx {
       this.fn.jmp(Lend);
     }
     this.fn.block(Lfall);
+    if (inspect) {
+      // A generic composite tag does not prove the layout. Do not print
+      // a misleading object placeholder or infer element types from bits.
+      const arr = this.fresh('r'), obj = this.fresh('r');
+      this.ins(arr + ' = eq ' + tag + ', 5'); this.ins(obj + ' = eq ' + tag + ', 6');
+      const composite = this.fresh('r'); this.ins(composite + ' = or ' + arr + ', ' + obj);
+      this.ins('!' + arr); this.ins('!' + obj);
+      const bad = this.newLabel('INSP_UNPROVEN'), other = this.newLabel('INSP_OTHER');
+      this.fn.br(composite, bad, other);
+      this.fn.block(bad);
+      this.ins('!' + tag); this.ins('!' + pay); this.ins('panic(77056)');
+      this.fn.block(other);
+    }
     this.ins('!' + pay);
     const fo = this.litStr('[object Object]');
     this.ins('store ' + resSlot + '+0, ' + fo.reg + ' as ptr');
@@ -15866,6 +15893,107 @@ export function buildArray(c, elems, elemTy) {
   });
   return arr;
 }
+// A display layout is compiler evidence, not data recovered from an
+// erased box. Its tag/payload words and non-display consumers are unchanged.
+function compositeDisplayLayout(v) {
+  if (v.ty.k === 'arr') return { tag: 5, ty: v.ty };
+  if (v.ty.k === 'obj' && v.plainRecord) return { tag: 6, ty: v.ty };
+  return undefined;
+}
+
+function flatAtomKind(t) {
+  const k = scalarKind(t);
+  return k === 'num' || k === 'bool' ? k : null;
+}
+
+function flatAtomText(c, value, kind, inspect) {
+  G.flatDisplayEnabled = true;
+  const str = c.fresh('r');
+  c.ins(str + ' = call @__ts_flat_' + kind + '_text(' + value + ', ' + (inspect ? 1 : 0) + ')');
+  c.ins('!' + value);
+  return str;
+}
+
+function concatDisplay(c, left, right) {
+  const out = c.fresh('r');
+  c.ins(out + ' = call @__ts_str_concat(' + left + ', ' + right + ')');
+  c.ins('!' + left); c.ins('!' + right);
+  return out;
+}
+
+function flatCompositeDisplay(c, v, inspect) {
+  if (v.ty.k === 'obj') {
+    const fields = v.ty.fields;
+    // A direct plain-record literal has known property insertion order.
+    // Bound the default Node one-line format rather than guessing how it
+    // wraps, quotes keys or invokes conversion hooks.
+    if (fields.length > 2 || fields.some(f => fieldIsOpt(f) || !flatAtomKind(f.ty) ||
+        !/^[a-zA-Z_$][a-zA-Z0-9_$]{0,9}$/.test(f.name || '') ||
+        ['toString', 'valueOf', '__proto__'].includes(f.name))) {
+      throw unsupported(inspect ? 'INSPECT_RECORD' : 'STRING_RECORD', 'requires a short flat plain record literal');
+    }
+    if (!inspect || !fields.length) {
+      c.dropV(v);
+      return c.litStr(inspect ? '{}' : '[object Object]');
+    }
+    let acc = c.litStr('{ ').reg;
+    fields.forEach((f, i) => {
+      const n = c.fresh('r');
+      c.ins(n + ' = load ' + v.reg + '+' + fieldOffset(fields, i) + ' as ' + saTy(f.ty));
+      acc = concatDisplay(c, acc, c.litStr((i ? ', ' : '') + f.name + ': ').reg);
+      acc = concatDisplay(c, acc, flatAtomText(c, n, flatAtomKind(f.ty), true));
+    });
+    c.dropV(v);
+    return { reg: concatDisplay(c, acc, c.litStr(' }').reg), ty: STR };
+  }
+
+  const kind = flatAtomKind(v.ty.elem);
+  if (!kind) throw unsupported(inspect ? 'INSPECT_ARRAY' : 'STRING_ARRAY', 'requires a flat numeric or boolean array');
+  const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
+  const len = c.fresh('r'); c.ins(len + ' = load ' + v.reg + '+0 as u64');
+  const cap = c.fresh('r'); c.ins(cap + ' = load ' + v.reg + '+8 as u64');
+  const fits = c.fresh('r'); c.ins(fits + ' = ule ' + len + ', ' + cap); c.ins('!' + cap);
+  const short = c.fresh('r'); c.ins(short + ' = ule ' + len + ', 4');
+  const valid = c.fresh('r'); c.ins(valid + ' = and ' + fits + ', ' + short); c.ins('!' + fits); c.ins('!' + short);
+  const Lcheck = c.newLabel('DISP_CHECK'), Lbad = c.newLabel('DISP_BAD');
+  c.fn.br(valid, Lcheck, Lbad);
+  c.fn.block(Lbad); c.ins('!' + len); c.dropV(v); c.ins('panic(77056)');
+  c.fn.block(Lcheck);
+  const empty = c.fresh('r'); c.ins(empty + ' = eq ' + len + ', 0');
+  const Lz = c.newLabel('DISP_EMPTY'), Lnz = c.newLabel('DISP_ITEMS'), Lend = c.newLabel('DISP_END');
+  c.fn.br(empty, Lz, Lnz);
+  const save = (s) => { c.ins('store ' + slot + '+0, ' + s + ' as ptr'); c.ins('!' + s); };
+  c.fn.block(Lz); c.ins('!' + len); c.dropV(v);
+  save(c.litStr(inspect ? '[]' : '').reg); c.fn.jmp(Lend);
+  c.fn.block(Lnz);
+  save(c.litStr(inspect ? '[ ' : '').reg);
+  const item = (i) => {
+    const reg = c.fresh('r');
+    c.ins(reg + ' = load ' + v.reg + '+' + (16 + i * 8) + ' as ' + (kind === 'num' ? 'f64' : 'i64'));
+    const prefix = c.fresh('r'); c.ins(prefix + ' = load ' + slot + '+0 as ptr');
+    const withSep = i ? concatDisplay(c, prefix, c.litStr(inspect ? ', ' : ',').reg) : prefix;
+    save(concatDisplay(c, withSep, flatAtomText(c, reg, kind, inspect)));
+  };
+  item(0);
+  for (let i = 1; i < 4; i++) {
+    const has = c.fresh('r'); c.ins(has + ' = ugt ' + len + ', ' + i);
+    const next = c.newLabel('DISP_ITEM'), skip = c.newLabel('DISP_SKIP'), after = c.newLabel('DISP_AFTER');
+    c.fn.br(has, next, skip);
+    c.fn.block(next); item(i); c.fn.jmp(after);
+    c.fn.block(skip); c.fn.jmp(after);
+    c.fn.block(after);
+  }
+  c.ins('!' + len); c.dropV(v);
+  if (inspect) {
+    const prefix = c.fresh('r'); c.ins(prefix + ' = load ' + slot + '+0 as ptr');
+    save(concatDisplay(c, prefix, c.litStr(' ]').reg));
+  }
+  c.fn.jmp(Lend);
+  c.fn.block(Lend);
+  const out = c.fresh('r'); c.ins(out + ' = load ' + slot + '+0 as ptr');
+  return { reg: out, ty: STR };
+}
+
 export function printValue(c, v, err) {
   // (P2-5 remediation, M5) A value whose type came from tsrs `unknown`
   // (mapper flag `unknown`, e.g. `m.get("a")` on an uninstantiated
@@ -15986,7 +16114,7 @@ export function printValue(c, v, err) {
     case 'any': case 'union': {
       // Node's console displays a Date as ISO, including when a Date
       // is carried in a union. String(date) uses the separate UTC policy.
-      const s = v.ty.k === 'union' ? unionToStr(c, v, true) : c.toStr(v);
+      const s = v.ty.k === 'union' ? unionToStr(c, v, true) : c.anyToStr(v, true);
       c.ins('call ' + P + 'str(' + s.reg + ')');
       c.ins('!' + s.reg);
       return;
@@ -17447,7 +17575,9 @@ export function consoleFormat(c, fmt, restArgs, err) {
     flushLit();
     const argNode = restArgs[ai++];
     if (spec === 's') {
-      const sv = c.toStr(genExpr(c, argNode));
+      const arg = genExpr(c, argNode);
+      // Node's %s renderer inspects composite boxes, unlike String(box).
+      const sv = arg.ty.k === 'any' && arg.displayLayout ? c.anyToStr(arg, true) : c.toStr(arg);
       c.ins('call @__ts_' + (err ? 'eprint' : 'print') + '_str(' + sv.reg + ')');
       c.ins('!' + sv.reg);
     } else if (spec === 'd') {
@@ -20520,7 +20650,10 @@ export function genObjectLiteral(c, e, hintObjTy) {
       if (v.present) c.ins('!' + v.present);
     }
   }
-  return { reg: obj, ty: shape };
+  const plainRecord = !hintObjTy && e.properties.length === shape.fields.length &&
+    e.properties.every((p, i) => p.type === 'Property' && !p.computed && p.kind === 'init' && !p.method &&
+      (p.key.name ?? p.key.value) === shape.fields[i].name);
+  return { reg: obj, ty: shape, plainRecord };
 }
 export function spreadInto(c, arrSlot, srcVal, elemTy) {
   // append every element of srcVal (arr/tup/str) into the array in arrSlot
@@ -20650,6 +20783,120 @@ export function genArrayLiteral(c, e, hintTy) {
   });
   return { reg: arr, ty: arrT(elemTy), litElemTys };
 }
+
+const FLAT_DISPLAY_PRELUDE = `
+@const TSA_FLAT_MINUS_ZERO = utf8:"-0"
+
+@__ts_flat_num_text(v: f64, inspect: i64) -> ptr:
+L_ENTRY:
+    bits = bitcast v as u64
+    undef = eq bits, ${UNDEF_NUM_BITS}
+    nil = eq bits, ${NULL_NUM_BITS}
+    absent = or undef, nil
+    !undef
+    !nil
+    br absent -> L_ABSENT, L_VALUE
+L_ABSENT:
+    !absent
+    !bits
+    !v
+    inspect_a = ne inspect, 0
+    !inspect
+    br inspect_a -> L_MISSING, L_BLANK
+L_MISSING:
+    !inspect_a
+    panic(77056)
+L_BLANK:
+    !inspect_a
+    blank = call @__ts_str_const(&TSC_ZERO_S, 0)
+    return blank
+L_VALUE:
+    !absent
+    negz = eq bits, 9223372036854775808
+    want = ne inspect, 0
+    !inspect
+    rendernegz = and negz, want
+    !negz
+    !want
+    br rendernegz -> L_NEGZERO, L_CHECK_EXP
+L_NEGZERO:
+    !rendernegz
+    !bits
+    !v
+    minus = call @__ts_str_const(&TSA_FLAT_MINUS_ZERO, 2)
+    return minus
+L_CHECK_EXP:
+    !rendernegz
+    exp0 = lshr bits, 52
+    !bits
+    exp = and exp0, 2047
+    !exp0
+    special = eq exp, 2047
+    !exp
+    br special -> L_SPECIAL, L_FINITE
+L_SPECIAL:
+    !special
+    s = call @__ts_num_str(v)
+    !v
+    return s
+L_FINITE:
+    !special
+    lo = fcmp_ge v, -9007199254740991.0
+    hi = fcmp_le v, 9007199254740991.0
+    safe = and lo, hi
+    !lo
+    !hi
+    br safe -> L_INTEGER, L_RANGE
+L_RANGE:
+    !safe
+    !v
+    panic(77056)
+L_INTEGER:
+    !safe
+    iv = fptosi v as i64
+    fv = sitofp iv as f64
+    exact = fcmp_eq fv, v
+    !fv
+    !v
+    br exact -> L_RENDER, L_FRACTION
+L_FRACTION:
+    !exact
+    !iv
+    panic(77056)
+L_RENDER:
+    !exact
+    text = call @__ts_i64_str(iv)
+    !iv
+    return text
+
+@__ts_flat_bool_text(v: i64, inspect: i64) -> ptr:
+L_ENTRY:
+    isf = eq v, 0
+    ist = eq v, 1
+    valid = or isf, ist
+    !isf
+    !ist
+    br valid -> L_RENDER, L_MISSING
+L_RENDER:
+    !valid
+    !inspect
+    text = call @__ts_bool_str(v)
+    !v
+    return text
+L_MISSING:
+    !valid
+    !v
+    want = ne inspect, 0
+    !inspect
+    br want -> L_UNSUPPORTED, L_BLANK
+L_UNSUPPORTED:
+    !want
+    panic(77056)
+L_BLANK:
+    !want
+    blank = call @__ts_str_const(&TSC_ZERO_S, 0)
+    return blank
+`;
 
 const DATE_UTC_PRELUDE = `
 @import "sa_std/time/time.sai"
@@ -22695,7 +22942,7 @@ export function genVarDecl(c, st) {
       else if ((d.init.type === 'ArrowFunctionExpression' || d.init.type === 'FunctionExpression') && ty.k === 'fn') v = genFnValueInternal(c, d.init, ty, null);
       else v = genExpr(c, d.init);
       excRouteIfThrown(c, v);
-      c.storeVar(info, v);
+      c.storeVar(info, v, st.kind === 'const');
       // (hashmap E9) alias origin: a local initialized from an array
       // element/field read aliases that storage (see resolvePushTarget).
       if (d.init && d.init.type === 'MemberExpression' && ty.k === 'arr' && c.fnKind !== 'closure' && isPureLvalue(d.init)) info.aliasOrigin = d.init;
@@ -23362,6 +23609,7 @@ export function translate(entryPath) {
   parts.push(PRELUDE.trim());
   if (DATE_STRING_UTC) parts.push(DATE_UTC_PRELUDE.trim());
   parts.push(PRELUDE2.trim());
+  if (G.flatDisplayEnabled) parts.push(FLAT_DISPLAY_PRELUDE.trim());
   // (objfield) Dictionary runtime: only when the program uses a dict.
   if (G.dictEnabled) parts.push(DICT_PRELUDE.trim());
   // (prim_set) Set runtime: only when the program uses a Set.
