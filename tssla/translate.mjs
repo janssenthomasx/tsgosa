@@ -22517,6 +22517,58 @@ export function genBlock(c, stmts) {
     }
   }
 }
+// The proof has ruled out iteration-local captures and made the receiver
+// read/literal effect-free. Use a private table of strings, not the object's
+// physical field order and not a borrowed receiver carried past the body.
+function genStaticRecordForIn(c, st, keys) {
+  const labels = takeLabels(c);
+  if (keys.length === 0) return;
+  c.pushScope();
+  const keySlot = c.allocVar(st.left.declarations[0].id.name, STR, {});
+  const table = c.fresh('s');
+  c.ins(table + ' = stack_alloc ' + (keys.length * 8));
+  keys.forEach((name, i) => {
+    const value = c.litStr(name);
+    c.ins('store ' + table + '+' + (i * 8) + ', ' + value.reg + ' as ptr');
+    c.dropV(value);
+  });
+  const index = c.fresh('s');
+  c.ins(index + ' = stack_alloc 8');
+  c.ins('store ' + index + '+0, 0 as u64');
+  const Lcheck = c.newLabel('FIC'), Lbody = c.newLabel('FIB');
+  const Lstop = c.newLabel('FIS'), Lend = c.newLabel('FIE');
+  c.fn.jmp(Lcheck);
+  c.fn.block(Lcheck);
+  const pos = c.fresh('r'), more = c.fresh('r');
+  c.ins(pos + ' = load ' + index + '+0 as u64');
+  c.ins(more + ' = ult ' + pos + ', ' + keys.length);
+  c.ins('!' + pos);
+  c.fn.br(more, Lbody, Lstop);
+  c.fn.block(Lbody);
+  const current = c.fresh('r'), next = c.fresh('r'), offset = c.fresh('r');
+  c.ins(current + ' = load ' + index + '+0 as u64');
+  c.ins(next + ' = add ' + current + ', 1');
+  c.ins('store ' + index + '+0, ' + next + ' as u64');
+  c.ins('!' + next);
+  c.ins(offset + ' = mul ' + current + ', 8');
+  c.ins('!' + current);
+  const ptr = c.fresh('r'), key = c.fresh('r');
+  c.ins(ptr + ' = ptr_add ' + table + ', ' + offset);
+  c.ins('!' + offset);
+  c.ins(key + ' = load ' + ptr + '+0 as ptr');
+  c.ins('!' + ptr);
+  c.storeVar(keySlot, { reg: key, ty: STR });
+  // The next position is already stored; either kind of continue can
+  // target the test. No ephemeral cursor or receiver survives the body.
+  c.loops.push({ breakTo: Lend, continueTo: Lcheck, labels });
+  genStmt(c, st.body);
+  c.loops.pop();
+  if (!c.fn.terminated) c.fn.jmp(Lcheck);
+  c.fn.block(Lstop);
+  c.fn.jmp(Lend);
+  c.fn.block(Lend);
+  c.popScope();
+}
 export function genStmt(c, st) {
   switch (st.type) {
     case 'BlockStatement': c.pushScope(); genBlock(c, st.body); c.popScope(); return;
@@ -22608,6 +22660,12 @@ export function genStmt(c, st) {
       c.fn.jmp(Le);
       c.fn.block(Le);
       c.popScope();
+      return;
+    }
+    case 'ForInStatement': {
+      const keys = c.staticForInPlans?.get(st);
+      if (!keys) throw unsupported('STMT_ForInStatement', 'statement form ' + st.type);
+      genStaticRecordForIn(c, st, keys);
       return;
     }
     case 'ForOfStatement': {
@@ -24109,6 +24167,100 @@ function mainArrayAliasSlots(fc) {
   return aliases.size ? aliases : null;
 }
 
+function forInReceiver(n) {
+  while (n?.type === 'ParenthesizedExpression') n = n.expression;
+  return n;
+}
+function forInOwnKeys(node) {
+  const obj = forInReceiver(node);
+  if (obj?.type !== 'ObjectExpression') return null;
+  const seen = new Set(), indices = [], others = [];
+  for (const p of obj.properties) {
+    if (p.type !== 'Property' || p.computed || p.shorthand || p.method || p.kind !== 'init') return null;
+    const k = p.key;
+    const key = isId(k) ? k.name : k.type === 'Literal' && (typeof k.value === 'string'
+      || (Number.isSafeInteger(k.value) && k.value >= 0)) ? String(k.value) : null;
+    if (key === null || Object.hasOwn(Object.prototype, key) || seen.has(key)) return null;
+    if (!['num', 'str', 'bool'].some(kind => localArrayLiteralElement(p.value, kind))) return null;
+    seen.add(key);
+    // Array-index property names precede other strings. Leading zeros,
+    // "-0", and the reserved 2^32-1 boundary are ordinary string keys.
+    if (/^(0|[1-9][0-9]{0,9})$/.test(key) && Number(key) < 4294967295) indices.push(key);
+    else others.push(key);
+  }
+  indices.sort((a, b) => Number(a) - Number(b));
+  return indices.concat(others);
+}
+function forInConstTarget(st) {
+  const decl = st.left?.declarations?.[0];
+  if (st.left?.type !== 'VariableDeclaration' || st.left.kind !== 'const' || st.left.declarations.length !== 1
+      || !isId(decl?.id) || decl.id.typeAnnotation || decl.init) return false;
+  const name = decl.id.name;
+  // The iteration slot can be reused only when the file has no callable
+  // captures and each iteration treats this const binding as read-only.
+  return ![...walk(st.body)].some(n =>
+    ((n.type === 'AssignmentExpression' || n.type === 'ForInStatement') && isId(n.left, name))
+    || (n.type === 'UpdateExpression' && isId(n.argument, name)));
+}
+function standaloneForInPlans(program) {
+  let hasForIn = false;
+  for (const n of walk(program)) if (n.type === 'ForInStatement') { hasForIn = true; break; }
+  if (!hasForIn) return null;
+  const current = [...walk(program)];
+  // In this closed file, ordinary scalar effects and the genuine console.log
+  // are allowed; property effects, implicit iterator calls, external code
+  // loading and closures cannot provide inherited keys or escape the record.
+  const logObjects = new Set(), logMembers = new Set();
+  const opaque = new Set(['ImportDeclaration', 'ImportExpression', 'ExportDefaultDeclaration', 'ExportAllDeclaration',
+    'TSImportEqualsDeclaration', 'TSExportAssignment', 'TSModuleDeclaration', 'TSDeclareFunction', 'WithStatement',
+    'FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression', 'ObjectMethod', 'ClassDeclaration',
+    'ClassExpression', 'AwaitExpression', 'YieldExpression', 'NewExpression', 'TaggedTemplateExpression',
+    'ForOfStatement', 'SpreadElement']);
+  for (const n of current) {
+    if (opaque.has(n.type) || (n.type === 'ExportNamedDeclaration' && (n.source || n.declaration || n.specifiers.length))
+        || (n.type === 'Property' && n.kind !== 'init')
+        || (n.type === 'VariableDeclaration' && (n.declare || !['const', 'let', 'var'].includes(n.kind)))
+        || (n.type === 'VariableDeclarator' && !isId(n.id))
+        || (n.type === 'AssignmentExpression' && !isId(n.left))
+        || (n.type === 'UpdateExpression' && !isId(n.argument))
+        || (n.type === 'UnaryExpression' && n.operator === 'delete')) return null;
+    if (n.type === 'CallExpression') {
+      const m = n.callee;
+      if (n.optional || m?.type !== 'MemberExpression' || m.optional || m.computed
+          || !isId(m.object, 'console') || !isId(m.property, 'log')) return null;
+      logObjects.add(m.object);
+      logMembers.add(m);
+    }
+  }
+  if (current.some(n => (isId(n, 'console') && !logObjects.has(n))
+      || (n.type === 'MemberExpression' && !logMembers.has(n)))) return null;
+
+  const records = new Map(), plans = new Map(), originPlans = [];
+  program.body.forEach((st, ix) => {
+    if (st.type !== 'VariableDeclaration' || st.kind !== 'const') return;
+    for (const d of st.declarations) {
+      const keys = forInOwnKeys(d.init);
+      if (!isId(d.id) || d.id.name === 'undefined' || !keys || records.has(d.id.name)) continue;
+      records.set(d.id.name, { ix, keys, closed: true, uses: new Set([d.id]) });
+    }
+  });
+  program.body.forEach((st, ix) => {
+    for (const n of walk(st)) {
+      if (n.type !== 'ForInStatement' || !forInConstTarget(n)) continue;
+      const recv = forInReceiver(n.right);
+      const own = forInOwnKeys(recv);
+      if (own) { plans.set(n, own); continue; }
+      const home = isId(recv) ? records.get(recv.name) : null;
+      if (home && ix > home.ix) { home.uses.add(recv); originPlans.push([n, home]); }
+    }
+  });
+  for (const n of current) {
+    const home = isId(n) ? records.get(n.name) : null;
+    if (home && !home.uses.has(n)) home.closed = false;
+  }
+  for (const [loop, home] of originPlans) if (home.closed) plans.set(loop, home.keys);
+  return plans.size ? plans : null;
+}
 export function genMain(entryFc) {
   const fn = new Fn('main', [], 'i32');
   fn.block('L_ENTRY');
@@ -24197,7 +24349,10 @@ export function genMain(entryFc) {
   for (const p of G.order) {
     const fc = G.files.get(p);
     const c2 = fileCtx(fc, fn);
-    if (G.files.size === 1 && fc === entryFc) c2.mainArrayAliases = mainArrayAliasSlots(fc);
+    if (G.files.size === 1 && fc === entryFc) {
+      c2.mainArrayAliases = mainArrayAliasSlots(fc);
+      c2.staticForInPlans = standaloneForInPlans(fc.program);
+    }
     genSegment(c2, fc.program.body, 'mod:' + fc.prefix + ':', null);
   }
   if (G.excEnabled) {
