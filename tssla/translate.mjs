@@ -22747,6 +22747,9 @@ export function genStmt(c, st) {
       return;
     }
     case 'DoWhileStatement': {
+      // Prove the test in the enclosing scope, before the body can change
+      // its compiler facts. Emit the actual reads only at the post-test.
+      const plan = scalarPredicatePlan(c, st.test);
       const Lb = c.newLabel('DB'), Lc = c.newLabel('DC'), Le = c.newLabel('DE');
       c.fn.jmp(Lb);
       c.fn.block(Lb);
@@ -22755,10 +22758,11 @@ export function genStmt(c, st) {
       c.loops.pop();
       if (!c.fn.terminated) c.fn.jmp(Lc);
       c.fn.block(Lc);
-      const t = genExpr(c, st.test);
-      const cond = t.ty.k === 'union' ? truthyTagged(c, t) : c.truthy(t);
+      const t = plan ? null : genExpr(c, st.test);
+      const cond = t && (t.ty.k === 'union' ? truthyTagged(c, t) : c.truthy(t));
       const LbT = c.newLabel('DBT'), LeT = c.newLabel('DET');
-      c.fn.br(cond, LbT, LeT);
+      if (plan) emitScalarPredicate(c, plan, LbT, LeT);
+      else c.fn.br(cond, LbT, LeT);
       c.fn.block(LbT);
       c.fn.jmp(Lb);
       c.fn.block(LeT);
