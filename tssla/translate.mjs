@@ -22499,7 +22499,7 @@ export function genBlock(c, stmts) {
     // (mlq) Post-if (early-return) narrowing: when one side of an if
     // definitely exits, the rest of the block only runs with the test's
     // other value - narrow the remaining statements accordingly.
-    if (st.type === 'IfStatement' && i + 1 < stmts.length) {
+    if (st.type === 'IfStatement' && i + 1 < stmts.length && !c.predicateOnlyIfs?.has(st)) {
       let post = null;
       if (stmtAlwaysExits(st.consequent) && !stmtAlwaysExits(st.alternate)) post = narrowBindings(c, st.test, false);
       else if (stmtAlwaysExits(st.alternate) && !stmtAlwaysExits(st.consequent)) post = narrowBindings(c, st.test, true);
@@ -22517,6 +22517,122 @@ export function genBlock(c, stmts) {
     }
   }
 }
+// Condition-only lowering for already representable scalar leaves. Never
+// build a merged JavaScript operand value just to test its truthiness.
+function scalarIfPredicatePlan(c, root) {
+  if (!c.scalarAssignmentEntry || c.scalarAssignmentEntry.typeParameters?.params.length) return null;
+  // Preserve the ordinary lowering in a pre-existing narrowed context:
+  // in particular a newly admitted predicate/callee cannot rely on old
+  // presence or tag assumptions in a surrounding branch.
+  const peel = n => {
+    while (n.type === 'ParenthesizedExpression' || (n.type === 'UnaryExpression' && n.operator === '!')) {
+      n = n.type === 'ParenthesizedExpression' ? n.expression : n.argument;
+    }
+    return n;
+  };
+  const r = peel(root);
+  if (r.type !== 'LogicalExpression' || !['&&', '||'].includes(r.operator)
+      || c.memberNarrows.some(m => m.size) || c.scopes.some(scope => [...scope.values()].some(info => info.narrowOrig))) return null;
+  const kinds = ['num', 'bool', 'str'];
+  let hasOption = false;
+  const scalar = ty => {
+    if (!ty || !plainParameterScalar(ty)) return false;
+    if (ty.k === 'opt') hasOption = true;
+    return true;
+  };
+  const local = name => {
+    if (name === 'undefined') return null;
+    const info = c.lookup(name);
+    if (!info || info.rtKey || info.cell || info.narrowOrig) return null;
+    c.scalarAssignmentNestedNames ||= nestedCallableNames(c.scalarAssignmentEntry);
+    return c.scalarAssignmentNestedNames.has(name) ? null : info;
+  };
+  const visit = n => {
+    if (n.type === 'ParenthesizedExpression') return visit(n.expression);
+    if (n.type === 'UnaryExpression' && n.operator === '!') {
+      const input = visit(n.argument);
+      return input ? { op: '!', input } : null;
+    }
+    if (n.type === 'LogicalExpression' && ['&&', '||'].includes(n.operator)) {
+      const left = visit(n.left), right = visit(n.right);
+      return left && right ? { op: n.operator, left, right } : null;
+    }
+    if (n.type === 'Literal' && (n.value === null || ['number', 'boolean', 'string'].includes(typeof n.value))) return { literal: n };
+    if (isId(n)) {
+      const slot = local(n.name);
+      return slot && scalar(slot.ty) ? { slot } : null;
+    }
+    if (n.type === 'MemberExpression' && !n.optional && isId(n.object)) {
+      const record = local(n.object.name);
+      const key = n.computed ? memberName(n) : (isId(n.property) ? n.property.name : null);
+      if (!record?.fixedLogicalRecordDecl || key === null) return null;
+      const i = findField(record.ty.fields, key);
+      if (i < 0) return null;
+      const field = record.ty.fields[i];
+      return scalar(fieldIsOpt(field) ? optT(fieldInner(field)) : field.ty) ? { record, key } : null;
+    }
+    if (n.type === 'CallExpression' && !n.optional && isId(n.callee) && n.arguments.length === 0
+        && !n.typeArguments && !n.typeParameters) {
+      const name = n.callee.name;
+      const fd = c.fc.functions.get(name), fn = fd?.impl?.node;
+      if (fn?.type !== 'FunctionDeclaration' || fn.async || fn.generator || fn.params.length
+          || fd.nsInfo || fd.sigs.length !== 1 || fd.typeParams.length || !kinds.includes(fd.impl.sig.retTy?.k)
+          || c.lookup(name) || c.captures.has(name) || rtVarOf(c.fc, name, false)) return null;
+      // A local declaration may not yet have emitted its slot. Do not
+      // resolve through a local/inner spelling even in that case.
+      c.predicateLocalNames ||= (() => {
+        const bound = new Set();
+        for (const x of walk(c.scalarAssignmentEntry.body)) {
+          if (x.type === 'VariableDeclarator') collectPatternNames(x.id, bound);
+          if (x.type === 'CatchClause' && x.param) collectPatternNames(x.param, bound);
+          if (['FunctionDeclaration', 'ClassDeclaration'].includes(x.type) && isId(x.id)) bound.add(x.id.name);
+        }
+        return bound;
+      })();
+      return c.predicateLocalNames.has(name) ? null : { call: fd };
+    }
+    return null;
+  };
+  const plan = visit(root);
+  return hasOption ? plan : null;
+}
+function emitScalarIfPredicate(c, plan, whenTrue, whenFalse) {
+  if (plan.op === '!') { emitScalarIfPredicate(c, plan.input, whenFalse, whenTrue); return; }
+  if (plan.op === '&&' || plan.op === '||') {
+    const rhs = c.newLabel('IGR');
+    if (plan.op === '&&') emitScalarIfPredicate(c, plan.left, rhs, whenFalse);
+    else emitScalarIfPredicate(c, plan.left, whenTrue, rhs);
+    c.fn.block(rhs);
+    emitScalarIfPredicate(c, plan.right, whenTrue, whenFalse);
+    return;
+  }
+  let v;
+  if (plan.literal) v = genExpr(c, plan.literal);
+  else if (plan.slot) v = c.loadVar(plan.slot);
+  else if (plan.record) {
+    const base = c.loadVar(plan.record);
+    v = extractField(c, base, plan.key);
+    c.dropV(base);
+  } else {
+    const fn = ensureDeclFunction(plan.call, null);
+    if (fn.fd !== plan.call) throw unsupported('IF_GUARD_CALLEE', 'ambiguous scalar predicate callee');
+    v = emitCall(c, '@' + fn.saName, null, '0', '0', { out: [], extra: [] }, fn.fnTy.ret);
+    excRouteIfThrown(c, v);
+  }
+  if (v.ty.k === 'lit') v = { ...v, ty: v.ty.base };
+  if (v.ty.k === 'opt') {
+    if (!v.present) throw unsupported('IF_GUARD_PRESENCE', 'missing presence word for scalar predicate');
+    if (v.ty.inner.k === 'lit') v = { ...v, ty: optT(v.ty.inner.base) };
+  }
+  const cond = c.truthy(v);
+  // Only private predecessors drop this leaf's condition. Shared targets
+  // receive no operand or condition registers, even on a shortcut.
+  const Ly = c.newLabel('IGY'), Ln = c.newLabel('IGN');
+  c.fn.br(cond, Ly, Ln);
+  c.fn.block(Ly); c.fn.jmp(whenTrue);
+  c.fn.block(Ln); c.fn.jmp(whenFalse);
+}
+
 // The proof has ruled out iteration-local captures and made the receiver
 // read/literal effect-free. Use a private table of strings, not the object's
 // physical field order and not a borrowed receiver carried past the body.
@@ -22586,16 +22702,23 @@ export function genStmt(c, st) {
     }
     case 'ReturnStatement': genReturn(c, st); return;
     case 'IfStatement': {
-      const t = genExpr(c, st.test);
-      const cond = t.ty.k === 'union' ? truthyTagged(c, t) : c.truthy(t);
+      const plan = scalarIfPredicatePlan(c, st.test);
+      const t = plan ? null : genExpr(c, st.test);
+      const cond = t && (t.ty.k === 'union' ? truthyTagged(c, t) : c.truthy(t));
       const Lt = c.newLabel('IT'), Lf = c.newLabel('IF'), Le = c.newLabel('IE');
       const hasElse = !!st.alternate;
-      c.fn.br(cond, Lt, Lf);
+      if (plan) {
+        (c.predicateOnlyIfs ||= new WeakSet()).add(st);
+        emitScalarIfPredicate(c, plan, Lt, Lf);
+      } else c.fn.br(cond, Lt, Lf);
+      // An earlier operand being true is not an enduring fact: later
+      // operands and either arm can have side effects on other values.
+      // Keep the declared presence words, including after an early exit.
       c.fn.block(Lt);
-      withNarrowed(c, narrowBindings(c, st.test, true), () => { c.pushScope(); genStmt(c, st.consequent); c.popScope(); });
+      withNarrowed(c, plan ? [] : narrowBindings(c, st.test, true), () => { c.pushScope(); genStmt(c, st.consequent); c.popScope(); });
       if (!c.fn.terminated) c.fn.jmp(Le);
       c.fn.block(Lf);
-      if (hasElse) withNarrowed(c, narrowBindings(c, st.test, false), () => { c.pushScope(); genStmt(c, st.alternate); c.popScope(); });
+      if (hasElse) withNarrowed(c, plan ? [] : narrowBindings(c, st.test, false), () => { c.pushScope(); genStmt(c, st.alternate); c.popScope(); });
       if (!c.fn.terminated) c.fn.jmp(Le);
       c.fn.block(Le);
       return;
