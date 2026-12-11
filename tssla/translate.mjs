@@ -14226,7 +14226,9 @@ export function resolveTarget(c, node) {
   if (node.type === 'MemberExpression') {
     // (mlq) A write to a member path invalidates its flow-sensitive
     // narrowing (the member may hold a new value now, possibly absent).
-    invalidateMemberNarrow(c, memberPathKey(node));
+    const record = isId(node.object) ? c.lookup(node.object.name) : null;
+    if (record?.fixedLogicalRecordPeer) invalidateFixedRecordMemberNarrow(c, record, memberName(node));
+    else invalidateMemberNarrow(c, memberPathKey(node));
     // qualified namespace var: Util.Inner.v = ...
     const q = resolveQualified(c, node);
     if (q && q.kind === 'var') return { ty: q.info.ty, read: () => rtVarLoad(c, q.info.key), write: (val) => rtVarStore(c, q.info.key, val) };
@@ -14916,6 +14918,13 @@ function checkLogicalBindingCapture(c, name, op) {
     throw unsupported('LOGICAL_ASSIGN_TARGET', op + ' on a binding used by a nested callable');
   }
 }
+function invalidateFixedRecordMemberNarrow(c, record, key) {
+  // A literal bracket key can alias a narrowed dot path. A dot inside a
+  // literal key is not a path separator.
+  if (key === null || key.includes('.')) return;
+  invalidateMemberNarrow(c, record.name + '.' + key);
+  if (record.fixedLogicalRecordPeer) invalidateMemberNarrow(c, record.fixedLogicalRecordPeer + '.' + key);
+}
 function logicalAssignmentTarget(c, left, op) {
   const info = isId(left) ? c.lookup(left.name) : null;
   if (c.scalarAssignmentEntry && info?.mutableScalarLocal && !info.rtKey && !info.cell && !info.narrowOrig) {
@@ -14935,9 +14944,7 @@ function logicalAssignmentTarget(c, left, op) {
         const f = fields[fi], offset = fieldOffset(fields, fi);
         const inner = fieldInner(f);
         const ty = fieldIsOpt(f) ? optT(inner) : inner;
-        // A literal bracket key can alias a narrowed dot path. A dot
-        // inside a key is not a path separator, so omit such keys here.
-        if (!key.includes('.')) invalidateMemberNarrow(c, left.object.name + '.' + key);
+        invalidateFixedRecordMemberNarrow(c, record, key);
         // Keep the original receiver through RHS evaluation so the write
         // uses the very same reference as the read. The proof below comes
         // from the const initializer, not just a structural annotation.
@@ -23457,6 +23464,79 @@ function localDateDisplayDecl(c, body) {
   return uses.every(display) ? d : null;
 }
 
+// Find a closed, unambiguous pair of const bindings in this function's
+// outer block. The record itself may only be used for identity comparisons
+// and statically named scalar field access. Do not pass the object, e.g.
+// to a callee that could change its shape or freeze it, or grant a new
+// logical target based on a structural view of an escaped record.
+function localFixedRecordAliasPairs(body) {
+  const byName = new Map(), bindingIds = new Set(), groups = [];
+  for (const st of body.body) {
+    if (st.type !== 'VariableDeclaration' || st.kind !== 'const') continue;
+    for (const d of st.declarations) {
+      if (!isId(d.id) || d.id.name === 'undefined' || byName.has(d.id.name) || !d.init) continue;
+      let g = isId(d.init) ? byName.get(d.init.name) : null;
+      if (!g && d.init.type === 'ObjectExpression') {
+        g = { decls: [], closed: true };
+        groups.push(g);
+      }
+      if (!g) continue;
+      byName.set(d.id.name, g);
+      g.decls.push(d);
+      bindingIds.add(d.id);
+      if (isId(d.init)) bindingIds.add(d.init);
+    }
+  }
+  if (!groups.some(g => g.decls.length === 2)) return null;
+  const walkUse = (n, p, gp, nested) => {
+    if (!n || typeof n !== 'object') return;
+    if (Array.isArray(n)) { for (const x of n) walkUse(x, p, gp, nested); return; }
+    if (isId(n)) {
+      const g = byName.get(n.name);
+      if (!g || !g.closed || g.decls.length !== 2 || bindingIds.has(n)) return;
+      if ((p?.type === 'MemberExpression' && !p.computed && p.property === n)
+          || (p?.type === 'Property' && !p.computed && !p.shorthand && p.key === n)) return;
+      const compare = p?.type === 'BinaryExpression' && ['===', '!=='].includes(p.operator)
+        && isId(p.left) && isId(p.right);
+      const member = p?.type === 'MemberExpression' && p.object === n && !p.optional
+        && (p.computed ? memberName(p) !== null : isId(p.property))
+        && !(gp?.type === 'UnaryExpression' && gp.operator === 'delete')
+        && !(['CallExpression', 'NewExpression'].includes(gp?.type) && gp.callee === p)
+        && !(gp?.type === 'TaggedTemplateExpression' && gp.tag === p);
+      if (nested || (!compare && !member)) g.closed = false;
+      return;
+    }
+    nested ||= ['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression', 'ObjectMethod',
+      'ClassDeclaration', 'ClassExpression'].includes(n.type);
+    for (const key of Object.keys(n)) {
+      if (key === 'typeAnnotation' || key === 'returnType' || key === 'typeParameters') continue;
+      walkUse(n[key], n, p, nested);
+    }
+  };
+  walkUse(body, null, null, false);
+  return new Map(groups.filter(g => g.closed && g.decls.length === 2).map(g => [g.decls[1], g.decls[0]]));
+}
+function fixedLogicalRecordAlias(c, d, info, v) {
+  const origin = c.localFixedRecordAliasPairs?.get(d);
+  if (!origin || info.cell || Object.keys(c.typeEnv).length) return false;
+  const source = c.lookup(d.init.name);
+  if (!source?.fixedLogicalRecord || source.fixedLogicalRecordDecl !== origin
+      || source.rtKey || source.cell || source.narrowOrig || v.ty !== source.ty
+      || !plainParameterRecord(info.ty) || !sameTy(source.ty, info.ty)) return false;
+  // typeKey is the existing no-repack fast path. Check the actual ordered
+  // fields independently instead of depending on a serialized shape key
+  // for pointer provenance.
+  const src = source.ty.fields, dst = info.ty.fields;
+  if (src.length !== dst.length || !src.every((f, i) => f.name === dst[i].name
+      && !!f.opt === !!dst[i].opt && sameTy(f.ty, dst[i].ty))) return false;
+  // genVarDecl still performs the normal identifier load and store. Each
+  // const gets its own local slot, but both slots hold the original object
+  // pointer. Writes must invalidate either spelling's presence fact.
+  source.fixedLogicalRecordPeer = info.name;
+  info.fixedLogicalRecordPeer = source.name;
+  return true;
+}
+
 // Record field logical assignment only follows an ordinary data literal
 // into an uncaptured const slot. A shape annotation alone can't establish
 // that the original value had own data fields rather than accessors.
@@ -23527,7 +23607,12 @@ export function genVarDecl(c, st) {
         v = { reg: c.boxAny(v, LOCAL_DATE_DISPLAY_TAG), ty: ANY,
           displayLayout: { tag: LOCAL_DATE_DISPLAY_TAG, ty: v.ty } };
       }
-      if (fixedLogicalRecordInit(c, st, d, info, v)) info.fixedLogicalRecord = true;
+      if (fixedLogicalRecordInit(c, st, d, info, v)) {
+        info.fixedLogicalRecord = true;
+        info.fixedLogicalRecordDecl = d;
+      } else if (fixedLogicalRecordAlias(c, d, info, v)) {
+        info.fixedLogicalRecord = true;
+      }
       c.storeVar(info, v, st.kind === 'const');
       // (hashmap E9) alias origin: a local initialized from an array
       // element/field read aliases that storage (see resolvePushTarget).
@@ -23644,7 +23729,10 @@ export function buildFunction(job) {
     superName: ci ? ci.superName : null, isCtor: fnKind === 'ctor',
   });
   c.capturedNames = capturedNamesOf(c, node && node.body && node.body.type === 'BlockStatement' ? node.body.body : [], []);
-  if (fnKind === 'fn' && node?.type === 'FunctionDeclaration') c.scalarAssignmentEntry = node;
+  if (fnKind === 'fn' && node?.type === 'FunctionDeclaration') {
+    c.scalarAssignmentEntry = node;
+    if (node.body?.type === 'BlockStatement') c.localFixedRecordAliasPairs = localFixedRecordAliasPairs(node.body);
+  }
   if (fnKind === 'fn' && node?.body?.type === 'BlockStatement') c.localArraySlotBindings = localArraySlotBindings(node.body);
   // bind params
   fnTy.params.forEach((p, i) => {

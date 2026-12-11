@@ -15,10 +15,19 @@ field. The expression returns the selected value, not a test, and retains
 the normal distinction between nullish coalescing and truthiness. Other
 fields and ordinary assignment behavior are unchanged.
 
+A transparent alias is eligible only for one unambiguous outer-block
+const pair in the same named function. It must directly bind the already
+proven literal-root const and have the identical ordered scalar/presence
+layout. Every use of the two names must preserve ownership in the function
+by using only static field access or strict identity comparisons (apart
+from the alias initializer). The compiler keeps two lexical slots holding
+the same object pointer and invalidates both names' field narrowings for
+ordinary and logical writes.
+
 This does not extend the rule to number operands, key variables, other
 computed target expressions, computed keys in the initializer, arrays,
 accessors, prototype fields, property reordering, captured values,
-module variables, object spread, alias bindings as targets, mutable
+module variables, object spread, escaping or multiple aliases, mutable
 receivers, or objects from opaque calls. A structural type alone does
 not establish that a value is an own-data literal. The string literal
 `'0'` is one key spelling; a numeric operand `0` remains outside scope.
