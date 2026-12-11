@@ -1,0 +1,29 @@
+# Logical assignments on direct local data fields
+
+The existing scalar logical-assignment rules also cover a direct dot field
+on an uncaptured const in a named function, when that const is initialized
+by an ordinary object literal with a known, ordered scalar data layout.
+The field may be a number, boolean, string, or their existing optional
+forms. A missing optional field can use its existing presence slot; the
+object layout does not change.
+
+The receiver handle is loaded once and retained across RHS evaluation.
+Only a taken and normally completed RHS writes the field. The expression
+returns the selected value, not a test, and retains the normal distinction
+between nullish coalescing and truthiness. Other fields and ordinary
+assignment behavior are unchanged.
+
+This does not extend the rule to computed access or computed literal keys,
+arrays, accessors, prototype fields, property reordering, captured values,
+module variables, object spread, alias bindings as targets, mutable
+receivers, or objects from opaque calls. A structural type alone does not
+establish that a value is an own-data literal.
+
+Run with the tools pinned in the [strict profile](../strict-profile/README.md):
+
+    TSA_TSC=/path/to/typescript/bin/tsc SA_BIN=/path/to/sa \
+      node --test tssla/tests/direct-field-logical-assignment/run.mjs
+
+The lanes are TypeScript strict, Node erase-only, and TSA → SA check →
+build-exe → actual native execution. Native exit and raw streams must match
+Node. Set TSA_TRANSLATOR to reproduce the earlier baseline.

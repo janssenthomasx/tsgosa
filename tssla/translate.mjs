@@ -14910,17 +14910,53 @@ function nestedCallableNames(node) {
   }
   return names;
 }
-function genLocalLogicalAssign(c, e) {
-  const op = e.operator;
-  const info = isId(e.left) ? c.lookup(e.left.name) : null;
-  if (!c.scalarAssignmentEntry || !info?.mutableScalarLocal || info.rtKey || info.cell || info.narrowOrig) {
-    throw unsupported('LOGICAL_ASSIGN_TARGET', op + ' requires an ordinary mutable local scalar binding');
-  }
+function checkLogicalBindingCapture(c, name, op) {
   c.scalarAssignmentNestedNames ||= nestedCallableNames(c.scalarAssignmentEntry);
-  if (c.scalarAssignmentNestedNames.has(e.left.name)) {
+  if (c.scalarAssignmentNestedNames.has(name)) {
     throw unsupported('LOGICAL_ASSIGN_TARGET', op + ' on a binding used by a nested callable');
   }
-  const ty = info.ty;
+}
+function logicalAssignmentTarget(c, left, op) {
+  const info = isId(left) ? c.lookup(left.name) : null;
+  if (c.scalarAssignmentEntry && info?.mutableScalarLocal && !info.rtKey && !info.cell && !info.narrowOrig) {
+    checkLogicalBindingCapture(c, left.name, op);
+    return { ty: info.ty, read: () => c.loadVar(info), write: v => c.storeVar(info, v) };
+  }
+  if (c.scalarAssignmentEntry && left.type === 'MemberExpression' && !left.optional && !left.computed
+      && isId(left.object) && isId(left.property)) {
+    const record = c.lookup(left.object.name);
+    if (record?.fixedLogicalRecord && !record.rtKey && !record.cell && !record.narrowOrig) {
+      checkLogicalBindingCapture(c, left.object.name, op);
+      const fields = record.ty.fields;
+      const key = left.property.name;
+      const fi = findField(fields, key);
+      if (fi >= 0) {
+        const f = fields[fi], offset = fieldOffset(fields, fi);
+        const inner = fieldInner(f);
+        const ty = fieldIsOpt(f) ? optT(inner) : inner;
+        invalidateMemberNarrow(c, memberPathKey(left));
+        // Keep the original receiver through RHS evaluation so the write
+        // uses the very same reference as the read. The proof below comes
+        // from the const initializer, not just a structural annotation.
+        const base = c.loadVar(record);
+        return {
+          ty, baseReg: base.reg,
+          read: () => extractField(c, base, key),
+          write: v => {
+            c.ins('store ' + base.reg + '+' + offset + ', ' + v.reg + ' as ' + saTy(inner));
+            if (ty.k === 'opt') c.ins('store ' + base.reg + '+' + (offset + 8) + ', ' + (v.present || '1') + ' as i64');
+            c.dropV(v);
+          },
+        };
+      }
+    }
+  }
+  throw unsupported('LOGICAL_ASSIGN_TARGET', op + ' requires an ordinary mutable local scalar or a proven direct local record field');
+}
+function genScopedLogicalAssign(c, e) {
+  const op = e.operator;
+  const target = logicalAssignmentTarget(c, e.left, op);
+  const ty = target.ty;
   const inner = ty.k === 'opt' ? ty.inner : ty;
   if (!['num', 'bool', 'str'].includes(inner.k)) {
     throw unsupported('LOGICAL_ASSIGN_TARGET', op + ' requires a number, boolean, or string slot');
@@ -14928,7 +14964,7 @@ function genLocalLogicalAssign(c, e) {
 
   // Read the reference once. Separate predecessor blocks keep SA's branch
   // condition lifetimes local and leave a common lazy RHS path.
-  const old = c.loadVar(info);
+  const old = target.read();
   const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
   const pslot = ty.k === 'opt' ? c.fresh('s') : null;
   if (pslot) c.ins(pslot + ' = stack_alloc 8');
@@ -14977,18 +15013,19 @@ function genLocalLogicalAssign(c, e) {
       || (v.ty.k === 'opt' && ty.k !== 'opt')) {
     throw unsupported('LOGICAL_ASSIGN_VALUE', op + ' value does not fit the declared scalar binding');
   }
-  excRouteIfThrown(c, v);
+  excRouteIfThrown(c, v, target.baseReg ? [target.baseReg] : undefined);
   const next = c.coerce(v, ty);
-  c.storeVar(info, dupValue(c, next));
+  target.write(dupValue(c, next));
   save(next);
   c.fn.block(Lend);
+  if (target.baseReg) c.ins('!' + target.baseReg);
   const out = { reg: c.fresh('r'), ty };
   c.ins(out.reg + ' = load ' + slot + '+0 as ' + saTy(inner));
   if (pslot) { out.present = c.fresh('r'); c.ins(out.present + ' = load ' + pslot + '+0 as i64'); }
   return out;
 }
 export function genAssign(c, e) {
-  if (e.operator === '??=' || e.operator === '&&=' || e.operator === '||=') return genLocalLogicalAssign(c, e);
+  if (e.operator === '??=' || e.operator === '&&=' || e.operator === '||=') return genScopedLogicalAssign(c, e);
   if ((e.left.type === 'ArrayPattern' || e.left.type === 'ObjectPattern') && e.operator === '=') {
     const srcTy = typeOfExpr(c, e.right);
     let v;
@@ -23417,6 +23454,29 @@ function localDateDisplayDecl(c, body) {
   return uses.every(display) ? d : null;
 }
 
+// Record field logical assignment only follows an ordinary data literal
+// into an uncaptured const slot. A shape annotation alone can't establish
+// that the original value had own data fields rather than accessors.
+function fixedLogicalRecordInit(c, st, d, info, v) {
+  if (!c.scalarAssignmentEntry || st.kind !== 'const' || info.cell || d.init.type !== 'ObjectExpression'
+      || !plainParameterRecord(info.ty) || !plainParameterRecord(v.ty)) return false;
+  const keys = [];
+  for (const p of d.init.properties) {
+    if (p.type !== 'Property' || p.computed || p.method || p.kind !== 'init') return false;
+    const key = p.key.type === 'Identifier' ? p.key.name
+      : p.key.type === 'Literal' && typeof p.key.value === 'string' ? p.key.value : null;
+    if (key === null || Object.hasOwn(Object.prototype, key)) return false;
+    keys.push(key);
+  }
+  const seen = new Set(keys);
+  const layout = info.ty.fields;
+  if (seen.size !== keys.length || layout.some(f => typeof f.name !== 'string'
+      || Object.hasOwn(Object.prototype, f.name) || (!seen.has(f.name) && !fieldIsOpt(f)))) return false;
+  const present = layout.filter(f => seen.has(f.name));
+  return present.length === keys.length && v.ty.fields.length === keys.length
+    && keys.every((key, i) => key === present[i].name && key === v.ty.fields[i].name
+      && scalarKind(fieldInner(present[i])) === scalarKind(fieldInner(v.ty.fields[i])));
+}
 export function genVarDecl(c, st) {
   for (const d of st.declarations) {
     if (d.id.type === 'ArrayPattern' || d.id.type === 'ObjectPattern') {
@@ -23464,6 +23524,7 @@ export function genVarDecl(c, st) {
         v = { reg: c.boxAny(v, LOCAL_DATE_DISPLAY_TAG), ty: ANY,
           displayLayout: { tag: LOCAL_DATE_DISPLAY_TAG, ty: v.ty } };
       }
+      if (fixedLogicalRecordInit(c, st, d, info, v)) info.fixedLogicalRecord = true;
       c.storeVar(info, v, st.kind === 'const');
       // (hashmap E9) alias origin: a local initialized from an array
       // element/field read aliases that storage (see resolvePushTarget).

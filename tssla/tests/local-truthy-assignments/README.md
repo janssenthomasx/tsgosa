@@ -12,8 +12,9 @@ state, survives. A taken RHS runs once and is stored only if it completes
 normally. Ordinary AND, OR, and nullish assignment retain their old paths.
 
 This covers ordinary mutable named-function let bindings and parameters
-on the existing number/boolean/string carriers and nullable forms. It does
-not add captured variables, properties, computed/index targets, globals,
+on the existing number/boolean/string carriers and nullable forms. See the
+[direct local field profile](../direct-field-logical-assignment/README.md)
+for bounded field assignments. It does not add captured variables, computed/index targets, globals,
 or var/const/narrowed shadow bindings. The assignment RHS must fit the
 existing scalar carrier; no shared ABI, layout, or runtime changes are needed.
 The signed-zero fixture uses an arithmetic negative-zero producer to

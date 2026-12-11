@@ -8,7 +8,8 @@ not absent. The expression returns the value selected; the RHS is evaluated
 once only when needed. A throwing RHS does not store a new value.
 
 This profile requires a normal mutable local slot with a proven representation.
-It does not add property or index assignments, module/global storage, var,
+See the separate [direct local field profile](../direct-field-logical-assignment/README.md)
+for bounded field assignments. This profile does not add index assignments, module/global storage, var,
 captured bindings, narrowed shadow slots, or const. The same bounded scope
 also supports [truthy logical assignments](../local-truthy-assignments/README.md).
 A let without an initializer is covered when its
