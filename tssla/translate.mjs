@@ -30,6 +30,9 @@ import * as path from 'node:path';
 
 const TOOLS = process.env.TSSLA_TOOLS || '/media/vdb/tssla/tools';
 const DATE_STRING_UTC = process.env.TSSLA_DATE_TZ === 'UTC';
+// Private to proven Date display bindings. This is not a public any
+// discriminator: general conversions, containers, and calls cannot emit it.
+const LOCAL_DATE_DISPLAY_TAG = 9;
 const require2 = createRequire(path.join(TOOLS, 'noop.js'));
 const { parseSync } = require2('oxc-parser');
 
@@ -11036,15 +11039,16 @@ export class Ctx {
     this.ins('!' + val.reg);
     return { reg: out, ty: t };
   }
-  boxAny(val) {
+  boxAny(val, localDateTag) {
     // (P2-4 GAP-W2) box a literal by its base tag: the tag table has no
     // `lit` entry, so a litT used to return the raw register unboxed and
     // taggedEq then read its first bytes as a tag (reachable via
     // taggedEq -> boxForEq when the target union lacks the literal, e.g.
     // ("a"|"b") === "c"). Mirrors coerce's entry widening.
     if (val.ty.k === 'lit') val = { reg: val.reg, ty: val.ty.base, present: val.present };
-    if (val.ty.k === 'date') throw unsupported('DATE_ANY', 'Date handles have no any tag');
-    const tag = { num: 0, str: 1, bool: 2, null: 3, undef: 4, arr: 5, obj: 6, cls: 6, fn: 7, sym: 8, enum: 0, tup: 5 }[val.ty.k];
+    if (val.ty.k === 'date' && localDateTag !== LOCAL_DATE_DISPLAY_TAG) throw unsupported('DATE_ANY', 'Date handles have no any tag');
+    const tag = val.ty.k === 'date' ? LOCAL_DATE_DISPLAY_TAG
+      : { num: 0, str: 1, bool: 2, null: 3, undef: 4, arr: 5, obj: 6, cls: 6, fn: 7, sym: 8, enum: 0, tup: 5 }[val.ty.k];
     if (tag === undefined) { return val.reg; }
     if (val.ty.k === 'num' || val.ty.k === 'enum' || val.ty.k === 'bool') {
       // (repr-matrix) scalar sentinel boxes by absent kind (tag 4
@@ -11856,7 +11860,10 @@ export class Ctx {
       this.fn.block(doLabels[i]);
       if (cs.display) {
         const pv = this.fresh('r'); this.ins(pv + ' = bitcast ' + pay + ' as ptr'); this.ins('!' + pay);
-        const sv = flatCompositeDisplay(this, { reg: pv, ty: cs.ty }, inspect);
+        const typed = { reg: pv, ty: cs.ty };
+        const sv = cs.ty.k === 'date'
+          ? (inspect ? dateDisplay(this, typed) : this.toStr(typed))
+          : flatCompositeDisplay(this, typed, inspect);
         this.ins('store ' + resSlot + '+0, ' + sv.reg + ' as ptr'); this.ins('!' + sv.reg);
       } else if (cs.ty.k === 'num') {
         const pv = this.fresh('r');
@@ -22988,6 +22995,37 @@ function localArraySlotBindings(body) {
   return new Map(groups.filter(g => g.local && g.decls.length > 1).flatMap(g => g.decls.map(d => [d, g.elemKind])));
 }
 
+// Only a Date parameter boxed into the first local const may use the private
+// tag. Prove all reads by accepting only plain console display statements.
+// There is no path for the box to a field, argument, alias or closure.
+function localDateDisplayDecl(c, body) {
+  const [first, ...uses] = body.body;
+  if (first?.type !== 'VariableDeclaration' || first.kind !== 'const'
+      || first.declarations.length !== 1 || !uses.length) return null;
+  const d = first.declarations[0];
+  if (!isId(d.id) || d.id.typeAnnotation?.typeAnnotation?.type !== 'TSAnyKeyword'
+      || !isId(d.init) || d.init.name === 'undefined' || c.lookup(d.init.name)?.ty.k !== 'date'
+      || c.lookup(d.id.name) || ['console', 'String', 'undefined'].includes(d.id.name)) return null;
+  const shadowed = name => c.lookup(name) || c.captures.has(name) || rtVarOf(c.fc, name)
+    || findFunction(c.fc, name) || findClass(c.fc, name) || findEnum(c.fc, name)
+    || c.fc.imports.has(name) || c.fc.nsRoots.has(name);
+  if (shadowed('console') || shadowed('String')) return null;
+  const box = n => isId(n, d.id.name);
+  const displayArg = n => box(n)
+    || (n.type === 'UnaryExpression' && n.operator === 'typeof' && box(n.argument))
+    || (n.type === 'CallExpression' && !n.optional && isId(n.callee, 'String')
+        && n.arguments.length === 1 && box(n.arguments[0]))
+    || (n.type === 'Literal' && (typeof n.value === 'number' || typeof n.value === 'boolean'
+        || n.value === null || (typeof n.value === 'string' && !n.value.includes('%'))));
+  const display = st => {
+    const e = st.type === 'ExpressionStatement' ? st.expression : null;
+    return e?.type === 'CallExpression' && !e.optional && e.callee.type === 'MemberExpression'
+      && !e.callee.optional && !e.callee.computed && isId(e.callee.object, 'console')
+      && isId(e.callee.property, 'log') && e.arguments.every(displayArg);
+  };
+  return uses.every(display) ? d : null;
+}
+
 export function genVarDecl(c, st) {
   for (const d of st.declarations) {
     if (d.id.type === 'ArrayPattern' || d.id.type === 'ObjectPattern') {
@@ -23030,6 +23068,10 @@ export function genVarDecl(c, st) {
       else if ((d.init.type === 'ArrowFunctionExpression' || d.init.type === 'FunctionExpression') && ty.k === 'fn') v = genFnValueInternal(c, d.init, ty, null);
       else v = genExpr(c, d.init);
       excRouteIfThrown(c, v);
+      if (c.localDateDisplayDecl === d && !cell && ty.k === 'any' && v.ty.k === 'date') {
+        v = { reg: c.boxAny(v, LOCAL_DATE_DISPLAY_TAG), ty: ANY,
+          displayLayout: { tag: LOCAL_DATE_DISPLAY_TAG, ty: v.ty } };
+      }
       c.storeVar(info, v, st.kind === 'const');
       // (hashmap E9) alias origin: a local initialized from an array
       // element/field read aliases that storage (see resolvePushTarget).
@@ -23191,6 +23233,9 @@ export function buildFunction(job) {
   // body
   if (node && node.body) {
     if (node.body.type === 'BlockStatement') {
+      if (fnKind === 'fn' && retTy.k === 'void' && G.files.size === 1) {
+        c.localDateDisplayDecl = localDateDisplayDecl(c, node.body);
+      }
       const stmts = node.body.body;
       if (fnKind === 'ctor' && ctorState && ctorState.firstIsSuper && stmts.length) {
         genStmt(c, stmts[0]);
