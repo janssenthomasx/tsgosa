@@ -22853,16 +22853,40 @@ function closedDefaultArrayParameter(c, fn, param, kind) {
   for (const ref of walk(c.fc.program)) if (isId(ref, name) && !uses.has(ref)) return false;
   return true;
 }
-function localArrayDefaultStatement(c, statement) {
+function localDefaultRecordKey(p) {
+  if (p.type !== 'Property' || p.computed || p.method || p.kind !== 'init') return null;
+  const key = p.key.type === 'Identifier' ? p.key.name
+    : p.key.type === 'Literal' && typeof p.key.value === 'string' ? p.key.value : null;
+  return key !== null && !Object.hasOwn(Object.prototype, key) ? key : null;
+}
+function closedDefaultRecordType(fn, rhs, info) {
+  // Reuse the existing fixed-layout literal declaration proof. Nothing
+  // else may use this receiver, so later defaults cannot replace fields
+  // through an alias and inheritance/accessors never supply the fields.
+  const origin = info?.fixedLogicalRecordDecl;
+  if (!origin || info.fixedLogicalRecordPeer || origin.id.name !== rhs.name) return null;
+  const ty = info.ty;
+  for (const prop of origin.init.properties) {
+    const key = localDefaultRecordKey(prop);
+    const f = key === null ? null : ty.fields[findField(ty.fields, key)];
+    // Present source values are plain scalars. Missing optional fields
+    // already have a presence word; nullish literal layout is not widened.
+    if (!f || !localArrayLiteralElement(prop.value, scalarKind(fieldInner(f)))) return null;
+  }
+  for (const ref of walk(fn.body)) if (isId(ref, rhs.name) && ref !== origin.id && ref !== rhs) return null;
+  return ty;
+}
+function localDefaultStatement(c, statement) {
   const fn = c.scalarAssignmentEntry, e = forInReceiver(statement);
-  if (e?.type !== 'AssignmentExpression' || e.operator !== '=' || e.left.type !== 'ArrayPattern'
+  if (e?.type !== 'AssignmentExpression' || e.operator !== '='
+      || !['ArrayPattern', 'ObjectPattern'].includes(e.left.type)
       || !fn?.id || fn.async || fn.generator || fn.typeParameters?.params.length
       || G.files.size !== 1 || c.captures.size || c.loops.length
       || !c.fc.program.body.includes(fn) || c.fc.functions.get(fn.id.name)?.impl?.node !== fn
       || c.fc.functions.get(fn.id.name)?.sigs.length !== 1
       || c.scopes.some(scope => [...scope.values()].some(info => info.narrowOrig))) return false;
-  // This is a built-in array path, not user iterator dispatch. Do not
-  // expand this profile into imported or mutated iterator protocols.
+  // Stay on the existing built-in array and fixed record paths. Do not
+  // expand this profile into imported or mutated access protocols.
   c.closedLocalDefaultFile ??= ![...walk(c.fc.program)].some(n =>
     ['ImportDeclaration', 'ImportExpression', 'ExportDefaultDeclaration', 'ExportAllDeclaration',
       'TSImportEqualsDeclaration', 'TSExportAssignment', 'TSDeclareFunction', 'WithStatement'].includes(n.type)
@@ -22875,22 +22899,34 @@ function localArrayDefaultStatement(c, statement) {
     return info && !info.rtKey && !info.cell && !info.narrowOrig
       && !c.scalarAssignmentNestedNames.has(n.name) ? info : null;
   };
-  const leaves = e.left.elements.filter(Boolean);
+  const rhs = forInReceiver(e.right);
+  const array = e.left.type === 'ArrayPattern';
+  const recordTy = array ? null : closedDefaultRecordType(fn, rhs, local(rhs));
+  if (!array && !recordTy) return false;
+  const nodes = array ? e.left.elements.filter(Boolean).map(leaf => [leaf, null])
+    : e.left.properties.map(p => [p.value, localDefaultRecordKey(p)]);
+  const leaves = new Map();
   let elem = null;
-  for (const leaf of leaves) {
-    const info = leaf.type === 'AssignmentPattern' ? local(leaf.left) : null;
-    if (!info?.mutableScalarLocal || !['num', 'bool', 'str'].includes(info.ty.k)
-        || (elem && !sameTy(elem, info.ty))) return false;
-    elem = info.ty;
+  for (const [leaf, key] of nodes) {
+    const info = leaf?.type === 'AssignmentPattern' ? local(leaf.left) : null;
+    if (!info?.mutableScalarLocal || !['num', 'bool', 'str'].includes(info.ty.k)) return false;
+    if (array) {
+      if (elem && !sameTy(elem, info.ty)) return false;
+      elem = info.ty;
+    } else {
+      const field = key === null ? null : recordTy.fields[findField(recordTy.fields, key)];
+      if (!field || scalarKind(fieldInner(field)) !== info.ty.k) return false;
+    }
+    leaves.set(leaf, info.ty.k);
   }
-  if (!elem) return false;
+  if (!leaves.size) return false;
   const operand = (n, kind) => {
     n = forInReceiver(n);
     return localArrayLiteralElement(n, kind) || local(n)?.ty.k === kind;
   };
   let hasCall = false;
-  for (const leaf of leaves) {
-    if (operand(leaf.right, elem.k)) continue;
+  for (const [leaf, kind] of leaves) {
+    if (operand(leaf.right, kind)) continue;
     const call = forInReceiver(leaf.right);
     if (call?.type !== 'CallExpression' || call.optional || call.typeArguments || call.typeParameters
         || !isId(call.callee)) return false;
@@ -22898,8 +22934,8 @@ function localArrayDefaultStatement(c, statement) {
     if (localDefaultBuiltinNames.has(name) || c.lookup(name) || c.captures.has(name) || rtVarOf(c.fc, name, false)
         || callee?.type !== 'FunctionDeclaration' || !c.fc.program.body.includes(callee)
         || callee.async || callee.generator || fd.nsInfo || fd.typeParams.length || fd.sigs.length !== 1
-        || localDefaultScalarKeywords[callee.returnType?.typeAnnotation?.type] !== elem.k
-        || fd.impl.sig.retTy?.k !== elem.k || callee.params.length !== call.arguments.length) return false;
+        || localDefaultScalarKeywords[callee.returnType?.typeAnnotation?.type] !== kind
+        || fd.impl.sig.retTy?.k !== kind || callee.params.length !== call.arguments.length) return false;
     // A not-yet-emitted local/parameter of the same name isn't the proved
     // direct function, even if an outer declaration with that name exists.
     c.localDefaultBoundNames ||= (() => {
@@ -22921,8 +22957,8 @@ function localArrayDefaultStatement(c, statement) {
   }
   if (!hasCall) return false;
 
-  const rhs = forInReceiver(e.right), sourceTy = arrT(elem);
-  if (!plainDefaultArrayLiteral(rhs, elem.k)) {
+  const sourceTy = array ? arrT(elem) : recordTy;
+  if (array && !plainDefaultArrayLiteral(rhs, elem.k)) {
     const info = local(rhs);
     if (!info || !sameTy(info.ty, sourceTy)) return false;
     const param = fn.params.find(p => isId(p, rhs.name));
@@ -22937,7 +22973,7 @@ function localArrayDefaultStatement(c, statement) {
   }
 
   // A statement has no enclosing operand registers or observed result.
-  // Keep the one array read through the sequential bindings, dropping it
+  // Keep the source read through the sequential bindings, dropping it
   // only on exceptional exit or after the last successful assignment.
   const src = rhs.type === 'ArrayExpression' ? genArrayLiteral(c, rhs, sourceTy) : genExpr(c, rhs);
   excRouteIfThrown(c, src);
@@ -22952,7 +22988,7 @@ export function genStmt(c, st) {
     case 'BlockStatement': c.pushScope(); genBlock(c, st.body); c.popScope(); return;
     case 'EmptyStatement': case 'DebuggerStatement': return;
     case 'ExpressionStatement': {
-      if (localArrayDefaultStatement(c, st.expression)) return;
+      if (localDefaultStatement(c, st.expression)) return;
       const v = genExpr(c, st.expression); c.dropV(v); return;
     }
     case 'VariableDeclaration': genVarDecl(c, st); return;
