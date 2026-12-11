@@ -23179,7 +23179,12 @@ function checkedCaughtNumericBinary(c, expression, initializedName = null) {
     const info = c.lookup(n.name);
     return info?.ty.k === kind && !info.cell && !info.rtKey && !info.narrowOrig;
   };
-  const direct = n => {
+  const localUpdate = node => {
+    const n = forInReceiver(node);
+    return n?.type === 'UpdateExpression' && ['++', '--'].includes(n.operator)
+      && n.argument.name !== initializedName && stableNumericLocal(c, n.argument);
+  };
+  const direct = (n, allowArgumentUpdate = false) => {
     if (n?.type !== 'CallExpression' || n.optional || n.typeArguments || n.typeParameters || !isId(n.callee)) return false;
     const name = n.callee.name, fd = c.fc.functions.get(name), fn = fd?.impl?.node;
     if (localDefaultBuiltinNames.has(name) || c.lookup(name) || c.captures.has(name) || rtVarOf(c.fc, name, false)
@@ -23196,16 +23201,24 @@ function checkedCaughtNumericBinary(c, expression, initializedName = null) {
       }
       return names;
     })();
+    let updatedArgument = false;
     return !c.checkedBinaryBoundNames.has(name) && fn.params.every((param, i) => {
       const kind = localDefaultScalarKeywords[param.typeAnnotation?.typeAnnotation?.type];
-      return isId(param) && !param.optional && (kind === 'num' || kind === 'bool')
-        && fd.impl.sig.params[i]?.ty.k === kind && plain(n.arguments[i], kind);
+      if (!isId(param) || param.optional || (kind !== 'num' && kind !== 'bool')
+          || fd.impl.sig.params[i]?.ty.k !== kind) return false;
+      const arg = n.arguments[i];
+      if (plain(arg, kind)) return true;
+      if (!allowArgumentUpdate || updatedArgument || kind !== 'num' || !localUpdate(arg)) return false;
+      updatedArgument = true;
+      return true;
     });
   };
   if (!direct(forInReceiver(e.left))) return null;
-  const rhs = forInReceiver(e.right), rhsCall = direct(rhs);
-  const update = rhs.type === 'UpdateExpression' && ['++', '--'].includes(rhs.operator)
-    && rhs.argument.name !== initializedName && stableNumericLocal(c, rhs.argument);
+  // Evaluate the right call's entire argument list only after the left
+  // checkpoint below. One stable local Number update needs no cleanup
+  // beyond the ordinary call/operand paths.
+  const rhs = forInReceiver(e.right), rhsCall = direct(rhs, true);
+  const update = localUpdate(rhs);
   const assign = rhs.type === 'AssignmentExpression' && rhs.operator === '='
     && rhs.left.name !== initializedName && stableNumericLocal(c, rhs.left) && plain(rhs.right, 'num');
   if (!rhsCall && !update && !assign && !plain(rhs, 'num')) return null;
