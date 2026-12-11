@@ -23446,6 +23446,55 @@ export function fileCtx(fc, fn) {
   }
   return c;
 }
+
+// A standalone entry can share array lookups in its synthetic main without
+// changing any module cell. Prove use and declaration order over the entire
+// file; even an unrelated opaque statement disables the plan.
+function mainArrayAliasSlots(fc) {
+  const homes = new Map(), aliases = new Map();
+  const own = n => isId(n) && homes.has(n.name);
+  const numeric = n => localArrayLiteralElement(n, 'num');
+  const onArray = n => n?.type === 'MemberExpression' && !n.optional && own(n.object);
+  const index = n => onArray(n) && n.computed && n.property.type === 'Literal'
+    && Number.isSafeInteger(n.property.value) && n.property.value >= 0;
+  const directCall = n => n?.type === 'CallExpression' && !n.optional;
+  const push = n => directCall(n) && onArray(n.callee) && !n.callee.computed
+    && isId(n.callee.property, 'push') && n.arguments.every(numeric);
+  const scalar = n => numeric(n) || index(n) || push(n)
+    || (n.type === 'Literal' && (typeof n.value === 'boolean' || typeof n.value === 'string' || n.value === null))
+    || (onArray(n) && !n.computed && isId(n.property, 'length'))
+    || (n.type === 'BinaryExpression' && (n.operator === '===' || n.operator === '!==') && own(n.left) && own(n.right));
+  const log = n => directCall(n) && n.callee.type === 'MemberExpression'
+    && !n.callee.optional && !n.callee.computed
+    && isId(n.callee.object, 'console') && isId(n.callee.property, 'log') && n.arguments.every(scalar);
+  for (const st of fc.program.body) {
+    if (st.type === 'EmptyStatement'
+        || (st.type === 'ExportNamedDeclaration' && !st.declaration && !st.source && st.specifiers.length === 0)) continue;
+    if (st.type === 'VariableDeclaration' && st.kind === 'const' && !st.declare) {
+      for (const d of st.declarations) {
+        if (!isId(d.id) || !d.init || homes.has(d.id.name)
+            || ['console', 'undefined', 'NaN', 'Infinity'].includes(d.id.name)) return null;
+        const info = rtVarOf(fc, d.id.name, false);
+        if (!info || info.ambient || info.ty.k !== 'arr' || info.ty.elem.k !== 'num') return null;
+        if (d.init.type === 'ArrayExpression' && d.init.elements.every(numeric)) {
+          homes.set(d.id.name, info.key);
+        } else if (own(d.init)) {
+          const home = homes.get(d.init.name);
+          homes.set(d.id.name, home);
+          aliases.set(d, home);
+        } else return null;
+      }
+      continue;
+    }
+    if (st.type === 'ExpressionStatement') {
+      const e = st.expression;
+      if (push(e) || log(e) || (e.type === 'AssignmentExpression' && e.operator === '=' && index(e.left) && numeric(e.right))) continue;
+    }
+    return null;
+  }
+  return aliases.size ? aliases : null;
+}
+
 export function genMain(entryFc) {
   const fn = new Fn('main', [], 'i32');
   fn.block('L_ENTRY');
@@ -23534,6 +23583,7 @@ export function genMain(entryFc) {
   for (const p of G.order) {
     const fc = G.files.get(p);
     const c2 = fileCtx(fc, fn);
+    if (G.files.size === 1 && fc === entryFc) c2.mainArrayAliases = mainArrayAliasSlots(fc);
     genSegment(c2, fc.program.body, 'mod:' + fc.prefix + ':', null);
   }
   if (G.excEnabled) {
@@ -23628,6 +23678,10 @@ export function genSegment(c, stmts, keyPrefix, nsQn) {
           else v = genExpr(c, d.init);
           excRouteIfThrown(c, v);
           rtVarStore(c, key, v);
+          // Keep every cell's ordinary initialization at its declaration.
+          // Only later reads/growth in this proven main context share a key.
+          const home = c.mainArrayAliases?.get(d);
+          if (home) c.declare(d.id.name, { ...c.lookup(d.id.name), rtKey: home });
         }
         break;
       case 'ExportNamedDeclaration':

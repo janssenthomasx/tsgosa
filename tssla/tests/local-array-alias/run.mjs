@@ -34,6 +34,10 @@ for (const [file, purpose] of [
   ['string-insert.ts', 'string aliases share growth from an index write, unshift and splice'],
   ['string-controls.ts', 'string in-capacity writes, independent arrays and mutable rebinding stay distinct'],
   ['string-carrier-controls.ts', 'string field and no-growth parameter behavior stay unchanged'],
+  ['module-grow.ts', 'module aliases preserve identity across repeated growth in a closed entry'],
+  ['module-init-order.ts', 'module aliases are bound in declaration order without merging independent roots'],
+  ['module-import-control.ts', 'module import initialization and in-place array mutation remain unchanged'],
+  ['module-opaque-control.ts', 'module closures and opaque calls retain their existing lowering'],
 ]) {
   test(purpose, () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'tssla-array-alias-'));
