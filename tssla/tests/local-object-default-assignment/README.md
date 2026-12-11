@@ -23,6 +23,9 @@ accessors, aliases, spread/rest, nested or computed keys, explicit
 nullish literal layouts, member targets, or value-producing expressions.
 It does not alter the earlier array assignment or declaration paths.
 
+See the [separate private record parameter profile](../private-record-default-assignment/README.md)
+for the restricted sole-parameter form.
+
 Run with the pinned tools in the [strict profile](../strict-profile/README.md):
 
 ~~~sh

@@ -22851,25 +22851,28 @@ const localDefaultBuiltinNames = new Set(['undefined', 'Date', 'parseInt', 'pars
 function plainDefaultArrayLiteral(e, kind) {
   return e?.type === 'ArrayExpression' && e.elements.every(v => localArrayLiteralElement(v, kind));
 }
-function closedDefaultArrayParameter(c, fn, param, kind) {
+function closedDefaultLiteralArgument(c, fn, param, accepts) {
   const name = fn.id.name;
   if (fn.params.length !== 1 || fn.params[0] !== param || param.optional || localDefaultBuiltinNames.has(name)) return false;
-  const annotation = param.typeAnnotation?.typeAnnotation;
-  if (annotation?.type !== 'TSArrayType'
-      || localDefaultScalarKeywords[annotation.elementType.type] !== kind) return false;
   const uses = new Set([fn.id]);
   for (const st of c.fc.program.body) {
     if (st.type !== 'ExpressionStatement') continue;
     const e = forInReceiver(st.expression);
     if (e?.type === 'CallExpression' && !e.optional && !e.typeArguments && !e.typeParameters
         && isId(e.callee, name) && e.arguments.length === 1
-        && plainDefaultArrayLiteral(e.arguments[0], kind)) uses.add(e.callee);
+        && accepts(e.arguments[0])) uses.add(e.callee);
   }
   if (uses.size === 1) return false;
   // No alias, exported function value, recursion or opaque argument can
-  // reach this parameter. Each admitted caller constructs its own array.
+  // reach this parameter. Each admitted top-level caller builds a literal.
   for (const ref of walk(c.fc.program)) if (isId(ref, name) && !uses.has(ref)) return false;
   return true;
+}
+function closedDefaultArrayParameter(c, fn, param, kind) {
+  const annotation = param.typeAnnotation?.typeAnnotation;
+  return annotation?.type === 'TSArrayType'
+    && localDefaultScalarKeywords[annotation.elementType.type] === kind
+    && closedDefaultLiteralArgument(c, fn, param, e => plainDefaultArrayLiteral(e, kind));
 }
 function localDefaultRecordKey(p) {
   if (p.type !== 'Property' || p.computed || p.method || p.kind !== 'init') return null;
@@ -22877,21 +22880,63 @@ function localDefaultRecordKey(p) {
     : p.key.type === 'Literal' && typeof p.key.value === 'string' ? p.key.value : null;
   return key !== null && !Object.hasOwn(Object.prototype, key) ? key : null;
 }
-function closedDefaultRecordType(fn, rhs, info) {
-  // Reuse the existing fixed-layout literal declaration proof. Nothing
-  // else may use this receiver, so later defaults cannot replace fields
-  // through an alias and inheritance/accessors never supply the fields.
-  const origin = info?.fixedLogicalRecordDecl;
-  if (!origin || info.fixedLogicalRecordPeer || origin.id.name !== rhs.name) return null;
-  const ty = info.ty;
-  for (const prop of origin.init.properties) {
-    const key = localDefaultRecordKey(prop);
-    const f = key === null ? null : ty.fields[findField(ty.fields, key)];
-    // Present source values are plain scalars. Missing optional fields
-    // already have a presence word; nullish literal layout is not widened.
-    if (!f || !localArrayLiteralElement(prop.value, scalarKind(fieldInner(f)))) return null;
+function sameDefaultRecordLayout(a, b) {
+  return b?.k === 'obj' && a.fields.length === b.fields.length && a.fields.every((f, i) => {
+    const g = b.fields[i];
+    return f.name === g.name && f.symId == null && g.symId == null
+      && !!f.opt === !!g.opt && sameTy(f.ty, g.ty);
+  });
+}
+function plainDefaultRecordArgument(c, e, target) {
+  if (e?.type !== 'ObjectExpression') return false;
+  const own = new Map();
+  for (const prop of e.properties) {
+    const key = localDefaultRecordKey(prop), field = key === null ? null : target.fields[findField(target.fields, key)];
+    if (!field || own.has(key) || !localArrayLiteralElement(prop.value, field.ty.k)) return false;
+    own.set(key, field.ty.k);
   }
-  for (const ref of walk(fn.body)) if (isId(ref, rhs.name) && ref !== origin.id && ref !== rhs) return null;
+  if (target.fields.some(f => !fieldIsOpt(f) && !own.has(f.name))) return false;
+
+  // This is the same shape built by the existing ordinary literal emitter.
+  // It either already has the physical layout, or the ordinary argument
+  // coercion remaps these present scalar fields and omitted optional fields
+  // by name. Even a matching serialized key must agree in ordered slots.
+  const shape = literalShape(c, e);
+  const keys = [...own.keys()];
+  return shape.fields.length === keys.length && plainParameterRecord(shape)
+    && shape.fields.every((f, i) => f.name === keys[i] && !fieldIsOpt(f) && scalarKind(f.ty) === own.get(f.name))
+    && (!sameTy(shape, target) || sameDefaultRecordLayout(shape, target));
+}
+function closedDefaultRecordType(c, fn, rhs, info) {
+  if (!info || info.fixedLogicalRecordPeer) return null;
+  const ty = info.ty, origin = info.fixedLogicalRecordDecl;
+  let binding;
+  if (origin) {
+    // Reuse the existing fixed-layout local literal declaration proof.
+    if (origin.id.name !== rhs.name) return null;
+    for (const prop of origin.init.properties) {
+      const key = localDefaultRecordKey(prop);
+      const f = key === null ? null : ty.fields[findField(ty.fields, key)];
+      if (!f || !localArrayLiteralElement(prop.value, scalarKind(fieldInner(f)))) return null;
+    }
+    binding = origin.id;
+  } else {
+    const param = fn.params[0];
+    if (!isId(param, rhs.name) || !param.typeAnnotation || ty.k !== 'obj') return null;
+    const declared = c.fc.functions.get(fn.id.name)?.impl?.sig?.params[0]?.ty;
+    const fields = new Set();
+    if (!plainParameterRecord(ty) || !sameDefaultRecordLayout(ty, declared)
+        || ty.fields.some(f => {
+          if (typeof f.name !== 'string' || Object.hasOwn(Object.prototype, f.name) || fields.has(f.name)
+              || !['num', 'bool', 'str'].includes(f.ty.k)) return true;
+          fields.add(f.name);
+          return false;
+        })) return null;
+    if (!closedDefaultLiteralArgument(c, fn, param, e => plainDefaultRecordArgument(c, e, ty))) return null;
+    binding = param;
+  }
+  // No other use in the callee may alias, expose, or alter the record.
+  for (const ref of walk(fn.body)) if (isId(ref, rhs.name) && ref !== binding && ref !== rhs) return null;
   return ty;
 }
 function closedDefaultInitializerIdentities(fn, decl, rhs) {
@@ -22950,7 +22995,7 @@ function localDefaultAssignment(c, expression, initializer = null) {
   };
   const rhs = forInReceiver(e.right);
   const array = e.left.type === 'ArrayPattern';
-  const recordTy = array ? null : closedDefaultRecordType(fn, rhs, local(rhs));
+  const recordTy = array ? null : closedDefaultRecordType(c, fn, rhs, local(rhs));
   if (!array && !recordTy) return false;
   const nodes = array ? e.left.elements.filter(Boolean).map(leaf => [leaf, null])
     : e.left.properties.map(p => [p.value, localDefaultRecordKey(p)]);
