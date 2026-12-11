@@ -20,7 +20,10 @@
 
 export const PTR_KINDS = ['arr', 'obj', 'cls', 'fn', 'dict', 'set', 'tup', 'sym'];
 
-// quiet NaN payloads (decimal u64 bit patterns, as emitted in SA text)
+// quiet NaN payloads (decimal u64 bit patterns, as emitted in SA text).
+// Use payload 0 when explicitly emitting a present JavaScript NaN.
+// Reserve payloads 1 and 2 for materializing absence.
+export const PRESENT_NAN_BITS = '9221120237041090560'; // payload 0
 export const UNDEF_NUM_BITS = '9221120237041090561'; // payload 1
 export const NULL_NUM_BITS = '9221120237041090562'; // payload 2
 

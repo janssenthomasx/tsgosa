@@ -44,7 +44,7 @@ const { parseSync } = require2('oxc-parser');
 // -> Reject UNSUPPORTED_MAPPED_TYPE; bridge unavailable at startup ->
 // Reject BRIDGE_UNAVAILABLE. Never a silent fallback to hand-rolled typing.
 import { mapTsrsType } from './map-tsrs-type.mjs';
-import { REPR, materializeAbsent } from './repr.mjs';
+import { PRESENT_NAN_BITS, REPR, materializeAbsent } from './repr.mjs';
 let __bridge = null, __bridgeErr = null;
 try {
   const __requireBridge = createRequire(import.meta.url);
@@ -7730,7 +7730,7 @@ L_NAN:
     !b
     !n
     !s
-    nan = bitcast 9221120237041090561 as f64
+    nan = bitcast ${PRESENT_NAN_BITS} as f64
     return nan
 
 @__ts_parse_int(s: ptr, radix: i64) -> f64:
@@ -8061,7 +8061,7 @@ L_NAN:
     !b
     !n
     !s
-    nan = bitcast 9221120237041090561 as f64
+    nan = bitcast ${PRESENT_NAN_BITS} as f64
     return nan
 
 @__ts_parse_float(s: ptr) -> f64:
@@ -8566,7 +8566,7 @@ L_NAN:
     !b
     !n
     !s
-    nan = bitcast 9221120237041090561 as f64
+    nan = bitcast ${PRESENT_NAN_BITS} as f64
     return nan
 
 @__ts_is_nan(v: f64) -> i64:
@@ -9396,7 +9396,7 @@ L_DRETR:
 L_NAN:
     !b
     !s
-    nan = bitcast 9221120237041090561 as f64
+    nan = bitcast ${PRESENT_NAN_BITS} as f64
     return nan
 
 @__ts_uri_encode(s: ptr) -> ptr:
@@ -11460,7 +11460,7 @@ export class Ctx {
     const r = this.fresh('r');
     // fmtFloat cannot express NaN/Infinity (it silently emitted 0.0/1.0);
     // emit the exact bit patterns instead (line D fix, see RESULT).
-    if (Number.isNaN(x)) this.ins(r + ' = bitcast 9221120237041090561 as f64');
+    if (Number.isNaN(x)) this.ins(r + ' = bitcast ' + PRESENT_NAN_BITS + ' as f64');
     else if (x === Infinity) this.ins(r + ' = bitcast 9218868437227405312 as f64');
     else if (x === -Infinity) this.ins(r + ' = bitcast 18444492273895866368 as f64');
     else this.ins(r + ' = ' + fmtFloat(x));
@@ -11497,6 +11497,16 @@ export class Ctx {
         this.ins('!' + val.reg);
         this.ins(c + ' = and ' + nz + ', ' + self);
         this.ins('!' + nz); this.ins('!' + self);
+        return c;
+      }
+      case 'date': {
+        // A present Date is an object even when its milliseconds are 0
+        // or NaN. Only the two reserved absence payloads are falsy.
+        const undef = absentCond(this, val, 'undefined');
+        const nil = absentCond(this, val, 'null');
+        const absent = this.fresh('r'); this.ins(absent + ' = or ' + undef + ', ' + nil);
+        this.ins('!' + undef); this.ins('!' + nil); this.ins('!' + val.reg);
+        this.ins(c + ' = eq ' + absent + ', 0'); this.ins('!' + absent);
         return c;
       }
       case 'str': {
@@ -13654,7 +13664,7 @@ export function binaryOp(c, op, l, r) {
     c.fn.br(isSent, Lc, Lk);
     c.fn.block(Lc);
     c.ins('!' + out);
-    const cb = c.fresh('r'); c.ins(cb + ' = 9221120237041090560');
+    const cb = c.fresh('r'); c.ins(cb + ' = ' + PRESENT_NAN_BITS);
     const cv = c.fresh('r'); c.ins(cv + ' = bitcast ' + cb + ' as f64'); c.ins('!' + cb);
     c.ins('store ' + slot + '+0, ' + cv + ' as f64'); c.ins('!' + cv);
     c.fn.jmp(Lm);
@@ -17202,9 +17212,7 @@ export function mathCall(c, mn, argNodes) {
   }
 }
 export function nanReg(c) {
-  const r = c.fresh('r');
-  c.ins(r + ' = bitcast 9221120237041090561 as f64');
-  return r;
+  return c.constF64(NaN);
 }
 // Strict ToNumber subset for isNaN/isFinite/%d/setTime: num direct, string
 // via @__ts_to_number (full-string parse), bool -> 0/1, null -> 0,
