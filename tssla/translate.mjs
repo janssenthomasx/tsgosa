@@ -22825,11 +22825,136 @@ function genScalarStringForOf(c, st, iter, name) {
   c.fn.block(Lend);
   c.popScope();
 }
+const localDefaultScalarKeywords = {
+  TSNumberKeyword: 'num', TSBooleanKeyword: 'bool', TSStringKeyword: 'str',
+};
+const localDefaultBuiltinNames = new Set(['undefined', 'Date', 'parseInt', 'parseFloat', 'isNaN',
+  'isFinite', 'encodeURIComponent', 'decodeURIComponent', 'String', 'Number', 'Boolean', 'Symbol', 'Array']);
+function plainDefaultArrayLiteral(e, kind) {
+  return e?.type === 'ArrayExpression' && e.elements.every(v => localArrayLiteralElement(v, kind));
+}
+function closedDefaultArrayParameter(c, fn, param, kind) {
+  const name = fn.id.name;
+  if (fn.params.length !== 1 || fn.params[0] !== param || param.optional || localDefaultBuiltinNames.has(name)) return false;
+  const annotation = param.typeAnnotation?.typeAnnotation;
+  if (annotation?.type !== 'TSArrayType'
+      || localDefaultScalarKeywords[annotation.elementType.type] !== kind) return false;
+  const uses = new Set([fn.id]);
+  for (const st of c.fc.program.body) {
+    if (st.type !== 'ExpressionStatement') continue;
+    const e = forInReceiver(st.expression);
+    if (e?.type === 'CallExpression' && !e.optional && !e.typeArguments && !e.typeParameters
+        && isId(e.callee, name) && e.arguments.length === 1
+        && plainDefaultArrayLiteral(e.arguments[0], kind)) uses.add(e.callee);
+  }
+  if (uses.size === 1) return false;
+  // No alias, exported function value, recursion or opaque argument can
+  // reach this parameter. Each admitted caller constructs its own array.
+  for (const ref of walk(c.fc.program)) if (isId(ref, name) && !uses.has(ref)) return false;
+  return true;
+}
+function localArrayDefaultStatement(c, statement) {
+  const fn = c.scalarAssignmentEntry, e = forInReceiver(statement);
+  if (e?.type !== 'AssignmentExpression' || e.operator !== '=' || e.left.type !== 'ArrayPattern'
+      || !fn?.id || fn.async || fn.generator || fn.typeParameters?.params.length
+      || G.files.size !== 1 || c.captures.size || c.loops.length
+      || !c.fc.program.body.includes(fn) || c.fc.functions.get(fn.id.name)?.impl?.node !== fn
+      || c.fc.functions.get(fn.id.name)?.sigs.length !== 1
+      || c.scopes.some(scope => [...scope.values()].some(info => info.narrowOrig))) return false;
+  // This is a built-in array path, not user iterator dispatch. Do not
+  // expand this profile into imported or mutated iterator protocols.
+  c.closedLocalDefaultFile ??= ![...walk(c.fc.program)].some(n =>
+    ['ImportDeclaration', 'ImportExpression', 'ExportDefaultDeclaration', 'ExportAllDeclaration',
+      'TSImportEqualsDeclaration', 'TSExportAssignment', 'TSDeclareFunction', 'WithStatement'].includes(n.type)
+    || (n.type === 'ExportNamedDeclaration' && (n.source || n.declaration || n.specifiers.length))
+    || isId(n, 'Symbol') || (n.type === 'MemberExpression' && memberName(n) === 'prototype'));
+  if (!c.closedLocalDefaultFile) return false;
+  c.scalarAssignmentNestedNames ||= nestedCallableNames(fn);
+  const local = n => {
+    const info = isId(n) && n.name !== 'undefined' ? c.lookup(n.name) : null;
+    return info && !info.rtKey && !info.cell && !info.narrowOrig
+      && !c.scalarAssignmentNestedNames.has(n.name) ? info : null;
+  };
+  const leaves = e.left.elements.filter(Boolean);
+  let elem = null;
+  for (const leaf of leaves) {
+    const info = leaf.type === 'AssignmentPattern' ? local(leaf.left) : null;
+    if (!info?.mutableScalarLocal || !['num', 'bool', 'str'].includes(info.ty.k)
+        || (elem && !sameTy(elem, info.ty))) return false;
+    elem = info.ty;
+  }
+  if (!elem) return false;
+  const operand = (n, kind) => {
+    n = forInReceiver(n);
+    return localArrayLiteralElement(n, kind) || local(n)?.ty.k === kind;
+  };
+  let hasCall = false;
+  for (const leaf of leaves) {
+    if (operand(leaf.right, elem.k)) continue;
+    const call = forInReceiver(leaf.right);
+    if (call?.type !== 'CallExpression' || call.optional || call.typeArguments || call.typeParameters
+        || !isId(call.callee)) return false;
+    const name = call.callee.name, fd = c.fc.functions.get(name), callee = fd?.impl?.node;
+    if (localDefaultBuiltinNames.has(name) || c.lookup(name) || c.captures.has(name) || rtVarOf(c.fc, name, false)
+        || callee?.type !== 'FunctionDeclaration' || !c.fc.program.body.includes(callee)
+        || callee.async || callee.generator || fd.nsInfo || fd.typeParams.length || fd.sigs.length !== 1
+        || localDefaultScalarKeywords[callee.returnType?.typeAnnotation?.type] !== elem.k
+        || fd.impl.sig.retTy?.k !== elem.k || callee.params.length !== call.arguments.length) return false;
+    // A not-yet-emitted local/parameter of the same name isn't the proved
+    // direct function, even if an outer declaration with that name exists.
+    c.localDefaultBoundNames ||= (() => {
+      const bound = new Set();
+      for (const param of fn.params) collectParamNames(param, bound);
+      for (const n of walk(fn.body)) {
+        if (n.type === 'VariableDeclarator') collectPatternNames(n.id, bound);
+        if (n.type === 'CatchClause' && n.param) collectPatternNames(n.param, bound);
+        if (['FunctionDeclaration', 'ClassDeclaration'].includes(n.type) && isId(n.id)) bound.add(n.id.name);
+      }
+      return bound;
+    })();
+    if (c.localDefaultBoundNames.has(name) || !callee.params.every((param, i) => {
+      const kind = localDefaultScalarKeywords[param.typeAnnotation?.typeAnnotation?.type];
+      return isId(param) && !param.optional && !!kind && fd.impl.sig.params[i]?.ty.k === kind
+        && operand(call.arguments[i], kind);
+    })) return false;
+    hasCall = true;
+  }
+  if (!hasCall) return false;
+
+  const rhs = forInReceiver(e.right), sourceTy = arrT(elem);
+  if (!plainDefaultArrayLiteral(rhs, elem.k)) {
+    const info = local(rhs);
+    if (!info || !sameTy(info.ty, sourceTy)) return false;
+    const param = fn.params.find(p => isId(p, rhs.name));
+    const own = fn.body.body.flatMap(st => st.type === 'VariableDeclaration' && st.kind === 'const'
+      ? st.declarations : []).filter(d => isId(d.id, rhs.name));
+    const origin = param || own[0]?.id;
+    if (!origin || (param ? own.length || !closedDefaultArrayParameter(c, fn, param, elem.k)
+      : own.length !== 1 || !plainDefaultArrayLiteral(own[0].init, elem.k))) return false;
+    // No other use of the source in this function can change/escape it or
+    // shadow its binding; scalar default arguments cannot transmit it.
+    for (const ref of walk(fn.body)) if (isId(ref, rhs.name) && ref !== origin && ref !== rhs) return false;
+  }
+
+  // A statement has no enclosing operand registers or observed result.
+  // Keep the one array read through the sequential bindings, dropping it
+  // only on exceptional exit or after the last successful assignment.
+  const src = rhs.type === 'ArrayExpression' ? genArrayLiteral(c, rhs, sourceTy) : genExpr(c, rhs);
+  excRouteIfThrown(c, src);
+  const leafTys = new Map();
+  patternLeafTypes(c, e.left, sourceTy, leafTys);
+  bindPattern(c, e.left, src, { kind: 'assign', leafTys, checkedLocalDefault: true });
+  c.dropV(src);
+  return true;
+}
 export function genStmt(c, st) {
   switch (st.type) {
     case 'BlockStatement': c.pushScope(); genBlock(c, st.body); c.popScope(); return;
     case 'EmptyStatement': case 'DebuggerStatement': return;
-    case 'ExpressionStatement': { const v = genExpr(c, st.expression); c.dropV(v); return; }
+    case 'ExpressionStatement': {
+      if (localArrayDefaultStatement(c, st.expression)) return;
+      const v = genExpr(c, st.expression); c.dropV(v); return;
+    }
     case 'VariableDeclaration': genVarDecl(c, st); return;
     case 'TSDeclareFunction': return;
     case 'FunctionDeclaration': {
@@ -23464,10 +23589,10 @@ export function isUndefCond(c, val) {
   if (val.ty.k === 'null' || val.ty.k === 'undef') { const r = c.fresh('r'); c.ins(r + ' = 1'); return r; }
   return absentCond(c, val, 'undefined');
 }
-export function applyDefault(c, val, defNode, ty, liveParameterRegs = null) {
+export function applyDefault(c, val, defNode, ty, liveRegs = null, errorCode = 'PARAM_PATTERN') {
   if (!defNode) return val;
   const raw = val.ty.k === 'lit' ? { ...val, ty: val.ty.base } : val;
-  const cond = liveParameterRegs ? absentCond(c, raw, 'undefined') : isUndefCond(c, val);
+  const cond = liveRegs ? absentCond(c, raw, 'undefined') : isUndefCond(c, val);
   const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
   const pslot = ty.k === 'opt' ? (() => { const s = c.fresh('s'); c.ins(s + ' = stack_alloc 8'); return s; })() : null;
   const inner = ty.k === 'opt' ? ty.inner : ty;
@@ -23476,14 +23601,15 @@ export function applyDefault(c, val, defNode, ty, liveParameterRegs = null) {
   c.fn.block(Lt);
   c.dropV(val);
   let dv = genExpr(c, defNode);
-  if (liveParameterRegs) {
+  if (liveRegs) {
     const own = dv.ty.k === 'opt' ? dv.ty.inner : dv.ty;
     const nullish = own.k === 'null' || own.k === 'undef';
     if ((nullish && ty.k !== 'opt') || (!nullish && scalarKind(own) !== scalarKind(inner))
         || (dv.ty.k === 'opt' && ty.k !== 'opt')) {
-      throw unsupported('PARAM_PATTERN', 'default result does not fit the scalar parameter binding');
+      const target = errorCode === 'PARAM_PATTERN' ? 'parameter binding' : 'assignment target';
+      throw unsupported(errorCode, 'default result does not fit the scalar ' + target);
     }
-    excRouteIfThrown(c, dv, liveParameterRegs);
+    excRouteIfThrown(c, dv, liveRegs);
   }
   dv = c.coerce(dv, ty);
   c.ins('store ' + slot + '+0, ' + dv.reg + ' as ' + saTy(inner));
@@ -23614,7 +23740,7 @@ export function extractObjRest(c, srcVal, used, restTy) {
   return { reg: blk, ty: outTy };
 }
 export function bindPattern(c, pattern, srcVal, mode) {
-  // mode: {kind:'decl'|'rt'|'assign'|'predecl', prefix?, leafTys: Map}
+  // mode: {kind:'decl'|'rt'|'assign'|'predecl', prefix?, leafTys: Map, checkedLocalDefault?}
   const leaf = (node, val) => {
     const ty = mode.leafTys.get(node) || val.ty;
     const v = ty && ty.k !== 'any' ? c.coerce(val, ty) : val;
@@ -23638,7 +23764,9 @@ export function bindPattern(c, pattern, srcVal, mode) {
       case 'Identifier': case 'MemberExpression': leaf(pat, val); return;
       case 'AssignmentPattern': {
         const ty = mode.leafTys.get(pat.left) || val.ty;
-        const dv = applyDefault(c, val, pat.right, ty);
+        const live = mode.checkedLocalDefault ? [srcVal.reg] : null;
+        const dv = applyDefault(c, val, pat.right, ty, live,
+          mode.checkedLocalDefault ? 'DESTRUCTURING_DEFAULT' : undefined);
         rec(pat.left, dv);
         return;
       }
