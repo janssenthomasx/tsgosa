@@ -22894,10 +22894,41 @@ function closedDefaultRecordType(fn, rhs, info) {
   for (const ref of walk(fn.body)) if (isId(ref, rhs.name) && ref !== origin.id && ref !== rhs) return null;
   return ty;
 }
-function localDefaultStatement(c, statement) {
-  const fn = c.scalarAssignmentEntry, e = forInReceiver(statement);
+function closedDefaultInitializerIdentities(fn, decl, rhs) {
+  const result = decl.id.name, source = rhs.name;
+  if (result === source || result === 'undefined') return null;
+  const uses = new Set([decl.id]), sourceUses = new Set();
+  let anchored = false;
+  // Only uses after the complete const initializer in its own block can
+  // see it. Neither spelling may escape as a value: these two operands
+  // perform only strict reference comparison, not conversion or indexing.
+  for (const block of walk(fn.body)) {
+    if (block.type !== 'BlockStatement') continue;
+    const i = block.body.findIndex(st => st.type === 'VariableDeclaration'
+      && st.kind === 'const' && st.declarations.length === 1 && st.declarations[0] === decl);
+    if (i < 0) continue;
+    anchored = true;
+    for (const st of block.body.slice(i + 1)) {
+      for (const e of walk(st)) {
+        if (e.type !== 'BinaryExpression' || !['===', '!=='].includes(e.operator)) continue;
+        const left = forInReceiver(e.left), right = forInReceiver(e.right);
+        if (isId(left, result) && isId(right, source)) {
+          uses.add(left); sourceUses.add(right);
+        } else if (isId(left, source) && isId(right, result)) {
+          uses.add(right); sourceUses.add(left);
+        }
+      }
+    }
+  }
+  if (!anchored) return null;
+  for (const ref of walk(fn.body)) if (isId(ref, result) && !uses.has(ref)) return null;
+  return sourceUses;
+}
+function localDefaultAssignment(c, expression, initializer = null) {
+  const fn = c.scalarAssignmentEntry, e = forInReceiver(expression);
   if (e?.type !== 'AssignmentExpression' || e.operator !== '='
       || !['ArrayPattern', 'ObjectPattern'].includes(e.left.type)
+      || (initializer && e.left.type !== 'ArrayPattern')
       || !fn?.id || fn.async || fn.generator || fn.typeParameters?.params.length
       || G.files.size !== 1 || c.captures.size || c.loops.length
       || !c.fc.program.body.includes(fn) || c.fc.functions.get(fn.id.name)?.impl?.node !== fn
@@ -22976,6 +23007,13 @@ function localDefaultStatement(c, statement) {
   if (!hasCall) return false;
 
   const sourceTy = array ? arrT(elem) : recordTy;
+  let identityUses = null;
+  if (initializer) {
+    const { decl, ty } = initializer;
+    if (!isId(rhs) || !sameTy(sourceTy, ty) || c.scalarAssignmentNestedNames.has(decl.id.name)) return false;
+    identityUses = closedDefaultInitializerIdentities(fn, decl, rhs);
+    if (!identityUses) return false;
+  }
   if (array && !plainDefaultArrayLiteral(rhs, elem.k)) {
     const info = local(rhs);
     if (!info || !sameTy(info.ty, sourceTy)) return false;
@@ -22985,29 +23023,30 @@ function localDefaultStatement(c, statement) {
     const origin = param || own[0]?.id;
     if (!origin || (param ? own.length || !closedDefaultArrayParameter(c, fn, param, elem.k)
       : own.length !== 1 || !plainDefaultArrayLiteral(own[0].init, elem.k))) return false;
-    // No other use of the source in this function can change/escape it or
-    // shadow its binding; scalar default arguments cannot transmit it.
-    for (const ref of walk(fn.body)) if (isId(ref, rhs.name) && ref !== origin && ref !== rhs) return false;
+    // Other source references are forbidden except the proved read-only
+    // identity operands after the whole initializer has completed.
+    for (const ref of walk(fn.body)) {
+      if (isId(ref, rhs.name) && ref !== origin && ref !== rhs && !identityUses?.has(ref)) return false;
+    }
   }
 
-  // A statement has no enclosing operand registers or observed result.
-  // Keep the source read through the sequential bindings, dropping it
-  // only on exceptional exit or after the last successful assignment.
+  // A whole statement or direct const initializer has no enclosing
+  // operand registers. The checked defaults unwind with the saved RHS
+  // on abrupt completion; on success give the caller that exact value.
   const src = rhs.type === 'ArrayExpression' ? genArrayLiteral(c, rhs, sourceTy) : genExpr(c, rhs);
   excRouteIfThrown(c, src);
   const leafTys = new Map();
   patternLeafTypes(c, e.left, sourceTy, leafTys);
   bindPattern(c, e.left, src, { kind: 'assign', leafTys, checkedLocalDefault: true });
-  c.dropV(src);
-  return true;
+  return src;
 }
 export function genStmt(c, st) {
   switch (st.type) {
     case 'BlockStatement': c.pushScope(); genBlock(c, st.body); c.popScope(); return;
     case 'EmptyStatement': case 'DebuggerStatement': return;
     case 'ExpressionStatement': {
-      if (localDefaultStatement(c, st.expression)) return;
-      const v = genExpr(c, st.expression); c.dropV(v); return;
+      const v = localDefaultAssignment(c, st.expression) || genExpr(c, st.expression);
+      c.dropV(v); return;
     }
     case 'VariableDeclaration': genVarDecl(c, st); return;
     case 'TSDeclareFunction': return;
@@ -24125,11 +24164,14 @@ export function genVarDecl(c, st) {
       mutableScalarLocal: st.kind === 'let' && !!(d.init || ty.k === 'opt') });
     if (localArray && d.init.type === 'ArrayExpression') info.localArraySlot = true;
     if (d.init) {
-      let v;
-      if ((ty.k === 'tup' || ty.k === 'arr') && d.init.type === 'ArrayExpression') v = genArrayLiteral(c, d.init, ty);
-      else if (d.init.type === 'ObjectExpression' && ty.k === 'obj') v = genObjectLiteral(c, d.init, ty);
-      else if ((d.init.type === 'ArrowFunctionExpression' || d.init.type === 'FunctionExpression') && ty.k === 'fn') v = genFnValueInternal(c, d.init, ty, null);
-      else v = genExpr(c, d.init);
+      let v = st.kind === 'const' && st.declarations.length === 1 && !cell && ty.k === 'arr'
+        ? localDefaultAssignment(c, d.init, { decl: d, ty }) : null;
+      if (!v) {
+        if ((ty.k === 'tup' || ty.k === 'arr') && d.init.type === 'ArrayExpression') v = genArrayLiteral(c, d.init, ty);
+        else if (d.init.type === 'ObjectExpression' && ty.k === 'obj') v = genObjectLiteral(c, d.init, ty);
+        else if ((d.init.type === 'ArrowFunctionExpression' || d.init.type === 'FunctionExpression') && ty.k === 'fn') v = genFnValueInternal(c, d.init, ty, null);
+        else v = genExpr(c, d.init);
+      }
       excRouteIfThrown(c, v);
       if (c.localDateDisplayDecl === d && !cell && ty.k === 'any' && v.ty.k === 'date') {
         v = { reg: c.boxAny(v, LOCAL_DATE_DISPLAY_TAG), ty: ANY,

@@ -24,6 +24,9 @@ literals, opaque array transport, custom iterator dispatch, or arbitrary
 default call expressions. Ordinary declarations and assigned values
 whose expression result is observed still use the earlier path.
 
+See the [separate direct const initializer profile](../array-default-const-initializer/README.md)
+for the restricted case that observes the result identity.
+
 Run with the pinned tools in the [strict profile](../strict-profile/README.md):
 
 ~~~sh
