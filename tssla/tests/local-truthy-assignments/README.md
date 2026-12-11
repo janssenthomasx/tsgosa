@@ -16,8 +16,9 @@ on the existing number/boolean/string carriers and nullable forms. It does
 not add captured variables, properties, computed/index targets, globals,
 or var/const/narrowed shadow bindings. The assignment RHS must fit the
 existing scalar carrier; no shared ABI, layout, or runtime changes are needed.
-The signed-zero fixture uses an arithmetic negative-zero producer, not
-the compiler's already-divergent standalone negative-zero literal.
+The signed-zero fixture uses an arithmetic negative-zero producer to
+isolate assignment. The [numeric negation profile](../numeric-negation/README.md)
+covers unary minus itself.
 
 Run with the tools pinned in the [strict profile](../strict-profile/README.md):
 

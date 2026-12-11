@@ -1,0 +1,10 @@
+const xs: number[] = [0];
+const one = -xs[4];
+const two = -(-xs[5]);
+const typedSlot: number = xs[6];
+const three = -typedSlot;
+const found = -xs[0];
+console.log(typeof one, Number.isNaN(one), one === undefined, one ?? 'not numeric');
+console.log(typeof two, Number.isNaN(two), two === undefined, two ?? 'not numeric');
+console.log(typeof three, Number.isNaN(three), three === undefined, three ?? 'not numeric');
+console.log(1 / found);

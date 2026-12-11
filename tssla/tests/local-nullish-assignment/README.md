@@ -16,9 +16,9 @@ optional slot can represent the initial undefined. An RHS must use the
 matching scalar carrier. No shared ABI, runtime, or array/object layout has
 changed. This does not change ordinary nullish coalescing.
 
-The numeric fixture checks signed zero via reciprocal, using a known negative
-zero producer. Direct negative-zero literal lowering is an older, separate
-compiler limitation.
+The numeric fixture checks signed zero via reciprocal, using an arithmetic
+negative-zero producer to isolate assignment. See the [numeric negation
+profile](../numeric-negation/README.md) for unary minus itself.
 
 Run with the tools pinned in the [strict profile](../strict-profile/README.md):
 

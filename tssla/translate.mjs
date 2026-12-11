@@ -14086,6 +14086,58 @@ export function typeofValue(c, v) {
     }
   }
 }
+function negateNumericValue(c, v) {
+  const raw = { reg: v.reg, ty: NUM, borrow: v.borrow };
+  const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
+  const Lend = c.newLabel('NEG_END');
+  const negativeZero = () => {
+    const r = c.fresh('r'); c.ins(r + ' = bitcast 9223372036854775808 as f64');
+    return r;
+  };
+  const save = reg => {
+    c.ins('store ' + slot + '+0, ' + reg + ' as f64'); c.ins('!' + reg);
+    c.fn.jmp(Lend);
+  };
+  const saveAbsent = isNull => {
+    c.dropV(raw);
+    // These are arithmetic results, not missing slots: -null is -0
+    // and -undefined is an ordinary NaN (also after a second negation).
+    save(isNull ? negativeZero() : nanReg(c));
+  };
+  if (v.present) {
+    const has = c.fresh('r'); c.ins(has + ' = eq ' + v.present + ', 1');
+    const Lraw = c.newLabel('NEG_RAW'), Lopt = c.newLabel('NEG_OPT_ABSENT');
+    c.fn.br(has, Lraw, Lopt);
+    c.fn.block(Lopt);
+    const isNull = c.fresh('r'); c.ins(isNull + ' = eq ' + v.present + ', 2'); c.ins('!' + v.present);
+    const Ln = c.newLabel('NEG_OPT_NULL'), Lu = c.newLabel('NEG_OPT_UNDEF');
+    c.fn.br(isNull, Ln, Lu);
+    c.fn.block(Ln); saveAbsent(true);
+    c.fn.block(Lu); saveAbsent(false);
+    c.fn.block(Lraw); c.ins('!' + v.present);
+  }
+  // Numeric slots can also carry absence in-band, e.g. a typed index
+  // miss stored in a number binding. Inspect the exact reserved bits.
+  const bits = c.fresh('r'); c.ins(bits + ' = bitcast ' + raw.reg + ' as i64');
+  const isUndef = c.fresh('r'); c.ins(isUndef + ' = eq ' + bits + ', ' + UNDEF_NUM_BITS);
+  const Lu = c.newLabel('NEG_UNDEF'), Lcheck = c.newLabel('NEG_CHECK_NULL');
+  c.fn.br(isUndef, Lu, Lcheck);
+  c.fn.block(Lu); c.ins('!' + bits); saveAbsent(false);
+  c.fn.block(Lcheck);
+  const isNull = c.fresh('r'); c.ins(isNull + ' = eq ' + bits + ', ' + NULL_NUM_BITS); c.ins('!' + bits);
+  const Ln = c.newLabel('NEG_NULL'), Lnum = c.newLabel('NEG_NUM');
+  c.fn.br(isNull, Ln, Lnum);
+  c.fn.block(Ln); saveAbsent(true);
+  c.fn.block(Lnum);
+  // +0 - +0 is +0. Subtracting from -0 implements numeric negation
+  // even for signed zeros, without depending on the backend's fneg lowering.
+  const z = negativeZero(), result = c.fresh('r');
+  c.ins(result + ' = fsub ' + z + ', ' + raw.reg); c.ins('!' + z); c.dropV(raw);
+  save(result);
+  c.fn.block(Lend);
+  const reg = c.fresh('r'); c.ins(reg + ' = load ' + slot + '+0 as f64');
+  return { reg, ty: NUM };
+}
 export function genUnary(c, e) {
   if (e.operator === 'typeof') {
     if (e.argument.type === 'Identifier') {
@@ -14102,6 +14154,7 @@ export function genUnary(c, e) {
     case '-': {
       if (v.ty.k === 'any' || v.ty.k === 'union') throw unsupported('ANY_ESCAPE', 'unary - on tagged value');
       const inner = v.ty.k === 'opt' ? { reg: v.reg, ty: v.ty.inner } : v;
+      if (inner.reg && scalarKind(inner.ty) === 'num') return negateNumericValue(c, v);
       if (v.ty.k === 'opt' && v.present) c.ins('!' + v.present);
       const z = c.constF64(0);
       const out = c.fresh('r');
