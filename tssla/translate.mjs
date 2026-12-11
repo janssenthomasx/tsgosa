@@ -9939,7 +9939,7 @@ export class Ctx {
     this.scopes = [new Map()];
     this.memberNarrows = []; // (mlq) stack of Maps: member-path key -> {ty, orig}, flow-sensitive member narrowing
     this.loops = [];
-    this.tryStack = [];      // [{unwind}] innermost last (batch 2, 6-3)
+    this.tryStack = [];      // [{unwind, hasCatch?}] innermost last (batch 2, 6-3)
     this.pendingLabels = []; // label names waiting for their loop/switch/block
     this.superName = opts.superName || null;
     this.isCtor = !!opts.isCtor;
@@ -15093,7 +15093,7 @@ function genScopedLogicalAssign(c, e) {
   if (pslot) { out.present = c.fresh('r'); c.ins(out.present + ' = load ' + pslot + '+0 as i64'); }
   return out;
 }
-function stableNumericRightShiftLocal(c, left) {
+function stableNumericLocal(c, left) {
   const owner = c.scalarAssignmentEntry;
   if (!owner || owner.async || owner.generator || owner.typeParameters?.params.length || !isId(left)) return false;
   const info = c.lookup(left.name);
@@ -15158,7 +15158,7 @@ export function genAssign(c, e) {
     return out;
   }
   const op = e.operator.slice(0, -1);
-  const shiftLocal = (op === '>>' || op === '>>>') && stableNumericRightShiftLocal(c, e.left);
+  const shiftLocal = (op === '>>' || op === '>>>') && stableNumericLocal(c, e.left);
   const cur = t.read();
   const r = genExpr(c, e.right);
   const nv = shiftLocal && cur.ty.k === 'num' && r.ty.k === 'num'
@@ -23159,12 +23159,80 @@ function localDefaultAssignment(c, expression, initializer = null) {
   bindPattern(c, e.left, src, { kind: 'assign', leafTys, checkedLocalDefault: true });
   return src;
 }
+const caughtNumericBinaryOps = new Set(['+', '-', '*', '/', '>>', '>>>']);
+function checkedCaughtNumericBinary(c, expression, initializedName = null) {
+  const e = forInReceiver(expression), owner = c.scalarAssignmentEntry;
+  if (e?.type !== 'BinaryExpression' || !caughtNumericBinaryOps.has(e.operator) || !G.excEnabled
+      || !owner?.id || owner.async || owner.generator || owner.typeParameters?.params.length
+      || !c.fc.program.body.includes(owner) || G.files.size !== 1 || c.captures.size || c.loops.length
+      || c.tryStack.length !== 1 || !c.tryStack[0].hasCatch
+      || c.memberNarrows.some(scope => scope.size)
+      || c.scopes.some(scope => [...scope.values()].some(info => info.narrowOrig))) return null;
+  const plain = (node, kind) => {
+    const n = forInReceiver(node);
+    if (n?.type === 'Literal') return typeof n.value === (kind === 'num' ? 'number' : 'boolean');
+    if (kind === 'num' && n?.type === 'UnaryExpression' && ['+', '-'].includes(n.operator)) {
+      const arg = forInReceiver(n.argument);
+      return arg.type === 'Literal' && typeof arg.value === 'number';
+    }
+    if (!isId(n) || n.name === initializedName || n.name === 'undefined') return false;
+    const info = c.lookup(n.name);
+    return info?.ty.k === kind && !info.cell && !info.rtKey && !info.narrowOrig;
+  };
+  const direct = n => {
+    if (n?.type !== 'CallExpression' || n.optional || n.typeArguments || n.typeParameters || !isId(n.callee)) return false;
+    const name = n.callee.name, fd = c.fc.functions.get(name), fn = fd?.impl?.node;
+    if (localDefaultBuiltinNames.has(name) || c.lookup(name) || c.captures.has(name) || rtVarOf(c.fc, name, false)
+        || fn?.type !== 'FunctionDeclaration' || !c.fc.program.body.includes(fn) || fn.async || fn.generator
+        || fd.nsInfo || fd.sigs.length !== 1 || fd.typeParams.length || fn.params.length !== n.arguments.length
+        || fn.returnType?.typeAnnotation?.type !== 'TSNumberKeyword' || fd.impl.sig.retTy?.k !== 'num') return false;
+    c.checkedBinaryBoundNames ||= (() => {
+      const names = new Set();
+      for (const p of owner.params) collectParamNames(p, names);
+      for (const node of walk(owner.body)) {
+        if (node.type === 'VariableDeclarator') collectPatternNames(node.id, names);
+        if (node.type === 'CatchClause' && node.param) collectPatternNames(node.param, names);
+        if (['FunctionDeclaration', 'ClassDeclaration'].includes(node.type) && isId(node.id)) names.add(node.id.name);
+      }
+      return names;
+    })();
+    return !c.checkedBinaryBoundNames.has(name) && fn.params.every((param, i) => {
+      const kind = localDefaultScalarKeywords[param.typeAnnotation?.typeAnnotation?.type];
+      return isId(param) && !param.optional && (kind === 'num' || kind === 'bool')
+        && fd.impl.sig.params[i]?.ty.k === kind && plain(n.arguments[i], kind);
+    });
+  };
+  if (!direct(forInReceiver(e.left))) return null;
+  const rhs = forInReceiver(e.right), rhsCall = direct(rhs);
+  const update = rhs.type === 'UpdateExpression' && ['++', '--'].includes(rhs.operator)
+    && rhs.argument.name !== initializedName && stableNumericLocal(c, rhs.argument);
+  const assign = rhs.type === 'AssignmentExpression' && rhs.operator === '='
+    && rhs.left.name !== initializedName && stableNumericLocal(c, rhs.left) && plain(rhs.right, 'num');
+  if (!rhsCall && !update && !assign && !plain(rhs, 'num')) return null;
+
+  // Only direct statements/initializers enter here, with no enclosing
+  // operand registers. A throw skips the remaining operand and operator;
+  // if the right call throws, release the saved left value as well.
+  const number = n => {
+    const v = genExpr(c, n);
+    if (v.ty.k !== 'num' || !v.reg || v.present || v.borrow) {
+      throw unsupported('CAUGHT_NUMERIC_BINARY', 'expected a proved ordinary number operand');
+    }
+    return v;
+  };
+  const l = number(e.left);
+  excRouteIfThrown(c, l);
+  const r = number(e.right);
+  if (rhsCall) excRouteIfThrown(c, r, [l.reg]);
+  return e.operator === '>>' || e.operator === '>>>'
+    ? numericRightShift(c, e.operator, l, r) : binaryOp(c, e.operator, l, r);
+}
 export function genStmt(c, st) {
   switch (st.type) {
     case 'BlockStatement': c.pushScope(); genBlock(c, st.body); c.popScope(); return;
     case 'EmptyStatement': case 'DebuggerStatement': return;
     case 'ExpressionStatement': {
-      const v = localDefaultAssignment(c, st.expression) || genExpr(c, st.expression);
+      const v = localDefaultAssignment(c, st.expression) || checkedCaughtNumericBinary(c, st.expression) || genExpr(c, st.expression);
       c.dropV(v); return;
     }
     case 'VariableDeclaration': genVarDecl(c, st); return;
@@ -23497,7 +23565,7 @@ export function genStmt(c, st) {
       if (hasCatch && st.handler.param && st.handler.param.type !== 'Identifier')
         throw unsupported('CATCH_PATTERN', 'catch parameter pattern');
       const Lunwind = c.newLabel('XU'), Lend = c.newLabel('XE');
-      c.tryStack.push({ unwind: Lunwind });
+      c.tryStack.push({ unwind: Lunwind, hasCatch });
       genStmt(c, st.block);
       c.tryStack.pop();
       if (!c.fn.terminated) {
@@ -24285,6 +24353,9 @@ export function genVarDecl(c, st) {
     if (d.init) {
       let v = st.kind === 'const' && st.declarations.length === 1 && !cell && ty.k === 'arr'
         ? localDefaultAssignment(c, d.init, { decl: d, ty }) : null;
+      if (!v && st.kind === 'const' && st.declarations.length === 1 && !cell && ty.k === 'num') {
+        v = checkedCaughtNumericBinary(c, d.init, name);
+      }
       if (!v) {
         if ((ty.k === 'tup' || ty.k === 'arr') && d.init.type === 'ArrayExpression') v = genArrayLiteral(c, d.init, ty);
         else if (d.init.type === 'ObjectExpression' && ty.k === 'obj') v = genObjectLiteral(c, d.init, ty);
