@@ -36,7 +36,7 @@ for (const [file, purpose, outsideScope] of [
   ['boundary/active-outer-fact.ts', 'an already-narrowed enclosing context is not widened', true],
   ['boundary/call-with-arg.ts', 'a predicate call with arguments keeps the previous lowering', true],
   ['boundary/captured.ts', 'a captured record is not a proven local slot', true],
-  ['boundary/classic-for.ts', 'a classic for condition is outside the while rule', true],
+  ['../optional-classic-for-guard/original.ts', 'the prior classic-for witness now passes in its separate predicate subset'],
   ['../optional-do-while-guard/original.ts', 'the original post-tested do-while now passes through its separate predicate rule'],
   ['boundary/dynamic-key.ts', 'an effectful property key is outside the proven layout', 'UNSUPPORTED_OBJ_FIELD'],
   ['boundary/opaque-parameter.ts', 'a parameter object does not prove own data fields', true],

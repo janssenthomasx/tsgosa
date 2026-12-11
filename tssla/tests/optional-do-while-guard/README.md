@@ -13,9 +13,10 @@ the post-test; break and return bypass it. Reached operands read their
 live values and presence once, and a thrown test does not enter another
 body. No new narrowing, merged operand value, or object layout is used.
 
-Classic for, value-producing logical expressions and unsupported
-receiver, call or narrowing shapes retain their previous lowering. The
-existing if and while paths are unchanged.
+The [classic for subset](../optional-classic-for-guard/README.md) is tested
+separately. Value-producing logical expressions and unsupported receiver,
+call or narrowing shapes retain their previous lowering. The existing if
+and while paths are unchanged.
 
 Run with the tools pinned in the [strict profile](../strict-profile/README.md):
 

@@ -22517,6 +22517,29 @@ export function genBlock(c, stmts) {
     }
   }
 }
+function scalarPredicateCallee(c, n) {
+  if (n?.type !== 'CallExpression' || n.optional || !isId(n.callee) || n.arguments.length !== 0
+      || n.typeArguments || n.typeParameters) return null;
+  const name = n.callee.name;
+  const fd = c.fc.functions.get(name), fn = fd?.impl?.node;
+  if (fn?.type !== 'FunctionDeclaration' || fn.async || fn.generator || fn.params.length
+      || fd.nsInfo || fd.sigs.length !== 1 || fd.typeParams.length
+      || !['num', 'bool', 'str'].includes(fd.impl.sig.retTy?.k)
+      || c.lookup(name) || c.captures.has(name) || rtVarOf(c.fc, name, false)) return null;
+  // A local declaration may not yet have emitted its slot. Do not
+  // resolve through a local/inner spelling even in that case.
+  c.predicateLocalNames ||= (() => {
+    const bound = new Set();
+    for (const x of walk(c.scalarAssignmentEntry.body)) {
+      if (x.type === 'VariableDeclarator') collectPatternNames(x.id, bound);
+      if (x.type === 'CatchClause' && x.param) collectPatternNames(x.param, bound);
+      if (['FunctionDeclaration', 'ClassDeclaration'].includes(x.type) && isId(x.id)) bound.add(x.id.name);
+    }
+    return bound;
+  })();
+  return c.predicateLocalNames.has(name) ? null : fd;
+}
+
 // Condition-only lowering for already representable scalar leaves. Never
 // build a merged JavaScript operand value just to test its truthiness.
 function scalarPredicatePlan(c, root) {
@@ -22533,7 +22556,6 @@ function scalarPredicatePlan(c, root) {
   const r = peel(root);
   if (r.type !== 'LogicalExpression' || !['&&', '||'].includes(r.operator)
       || c.memberNarrows.some(m => m.size) || c.scopes.some(scope => [...scope.values()].some(info => info.narrowOrig))) return null;
-  const kinds = ['num', 'bool', 'str'];
   let hasOption = false;
   const scalar = ty => {
     if (!ty || !plainParameterScalar(ty)) return false;
@@ -22571,27 +22593,8 @@ function scalarPredicatePlan(c, root) {
       const field = record.ty.fields[i];
       return scalar(fieldIsOpt(field) ? optT(fieldInner(field)) : field.ty) ? { record, key } : null;
     }
-    if (n.type === 'CallExpression' && !n.optional && isId(n.callee) && n.arguments.length === 0
-        && !n.typeArguments && !n.typeParameters) {
-      const name = n.callee.name;
-      const fd = c.fc.functions.get(name), fn = fd?.impl?.node;
-      if (fn?.type !== 'FunctionDeclaration' || fn.async || fn.generator || fn.params.length
-          || fd.nsInfo || fd.sigs.length !== 1 || fd.typeParams.length || !kinds.includes(fd.impl.sig.retTy?.k)
-          || c.lookup(name) || c.captures.has(name) || rtVarOf(c.fc, name, false)) return null;
-      // A local declaration may not yet have emitted its slot. Do not
-      // resolve through a local/inner spelling even in that case.
-      c.predicateLocalNames ||= (() => {
-        const bound = new Set();
-        for (const x of walk(c.scalarAssignmentEntry.body)) {
-          if (x.type === 'VariableDeclarator') collectPatternNames(x.id, bound);
-          if (x.type === 'CatchClause' && x.param) collectPatternNames(x.param, bound);
-          if (['FunctionDeclaration', 'ClassDeclaration'].includes(x.type) && isId(x.id)) bound.add(x.id.name);
-        }
-        return bound;
-      })();
-      return c.predicateLocalNames.has(name) ? null : { call: fd };
-    }
-    return null;
+    const call = scalarPredicateCallee(c, n);
+    return call ? { call } : null;
   };
   const plan = visit(root);
   return hasOption ? plan : null;
@@ -22631,6 +22634,59 @@ function emitScalarPredicate(c, plan, whenTrue, whenFalse) {
   c.fn.br(cond, Ly, Ln);
   c.fn.block(Ly); c.fn.jmp(whenTrue);
   c.fn.block(Ln); c.fn.jmp(whenFalse);
+}
+
+function classicForPredicatePlan(c, st) {
+  if (!c.scalarAssignmentEntry || !st.test) return null;
+  const nested = () => (c.scalarAssignmentNestedNames ||= nestedCallableNames(c.scalarAssignmentEntry));
+  const localSlot = n => {
+    const info = isId(n) ? c.lookup(n.name) : null;
+    return info?.mutableScalarLocal && !info.cell && !info.rtKey && !info.narrowOrig
+      && plainParameterScalar(info.ty) && !nested().has(n.name) ? info.ty : null;
+  };
+  const dataField = n => {
+    if (n.type !== 'MemberExpression' || n.optional || !isId(n.object)) return null;
+    const record = c.lookup(n.object.name);
+    const key = n.computed ? memberName(n) : (isId(n.property) ? n.property.name : null);
+    if (!record?.fixedLogicalRecordDecl || record.cell || record.rtKey || record.narrowOrig
+        || key === null || nested().has(n.object.name)) return null;
+    const i = findField(record.ty.fields, key);
+    if (i < 0) return null;
+    const f = record.ty.fields[i];
+    return fieldIsOpt(f) ? optT(fieldInner(f)) : f.ty;
+  };
+  const headerCall = n => {
+    const fd = scalarPredicateCallee(c, n);
+    // The normal expression emitter intercepts these built-in spellings.
+    // Do not provide a direct-declaration proof for a different call.
+    if (!fd || ['Date', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURIComponent',
+      'decodeURIComponent', 'String', 'Number', 'Boolean', 'Symbol', 'Array'].includes(fd.name)) return null;
+    return fd;
+  };
+  const literalKind = n => n?.type === 'Literal' && n.value === null ? 'null'
+    : ['num', 'bool', 'str'].find(k => localArrayLiteralElement(n, k));
+  const accepts = (ty, k) => !!ty && !!k && (k === 'null' ? ty.k === 'opt'
+    : scalarKind(ty.k === 'opt' ? ty.inner : ty) === k);
+  if (st.init) {
+    // A captured iteration variable would require a fresh binding per
+    // visit. Reusing the established local slot is only invisible for
+    // this simple, uncaptured let (no patterns, var, or expression init).
+    if (st.init.type !== 'VariableDeclaration' || st.init.kind !== 'let' || st.init.declarations.length !== 1) return null;
+    const d = st.init.declarations[0];
+    const ty = localSlot(d.id);
+    if (!accepts(ty, literalKind(d.init) || headerCall(d.init)?.impl.sig.retTy.k)) return null;
+  }
+  if (st.update) {
+    const n = st.update;
+    if (n.type === 'UpdateExpression') {
+      if (localSlot(n.argument)?.k !== 'num') return null;
+    } else if (n.type === 'AssignmentExpression') {
+      if (n.operator === '=') {
+        if (!accepts(localSlot(n.left) || dataField(n.left), literalKind(n.right))) return null;
+      } else if (!['+=', '-='].includes(n.operator) || localSlot(n.left)?.k !== 'num' || literalKind(n.right) !== 'num') return null;
+    } else if (!headerCall(n)) return null;
+  }
+  return scalarPredicatePlan(c, st.test);
 }
 
 // The proof has ruled out iteration-local captures and made the receiver
@@ -22776,7 +22832,9 @@ export function genStmt(c, st) {
       const Lc = c.newLabel('FC'), Lb = c.newLabel('FB'), Lu = c.newLabel('FU'), Le = c.newLabel('FE'), LeT = c.newLabel('FET');
       c.fn.jmp(Lc);
       c.fn.block(Lc);
-      if (st.test) {
+      const plan = classicForPredicatePlan(c, st);
+      if (plan) emitScalarPredicate(c, plan, Lb, LeT);
+      else if (st.test) {
         const t = genExpr(c, st.test);
         const cond = t.ty.k === 'union' ? truthyTagged(c, t) : c.truthy(t);
         c.fn.br(cond, Lb, LeT);
@@ -22787,7 +22845,13 @@ export function genStmt(c, st) {
       c.loops.pop();
       if (!c.fn.terminated) c.fn.jmp(Lu);
       c.fn.block(Lu);
-      if (st.update) { const v = genExpr(c, st.update); c.dropV(v); }
+      if (st.update) {
+        const v = genExpr(c, st.update);
+        // In the proved header, the only potentially throwing update is
+        // a standalone direct call. Route its exception before retesting.
+        if (plan && st.update.type === 'CallExpression') excRouteIfThrown(c, v);
+        c.dropV(v);
+      }
       c.fn.jmp(Lc);
       c.fn.block(LeT);
       c.fn.jmp(Le);

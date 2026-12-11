@@ -37,7 +37,7 @@ for (const [file, purpose, outsideScope] of [
   ['call-with-arg.ts', 'an existing successful call-with-argument case is unchanged'],
   ['boundary/active-outer-fact.ts', 'eligibility is not widened by a body invalidating an enclosing fact', true],
   ['boundary/captured.ts', 'a captured record is not a proven local test layout', true],
-  ['boundary/classic-for.ts', 'a classic for condition retains the previous lowering', true],
+  ['../optional-classic-for-guard/original.ts', 'the prior classic-for witness now passes in its separate predicate subset'],
   ['boundary/dynamic-key.ts', 'a dynamic key is outside the proved layout', 'UNSUPPORTED_OBJ_FIELD'],
   ['boundary/opaque-parameter.ts', 'a parameter object is not proved own data', true],
   ['boundary/value-context.ts', 'operand-producing expressions are not replaced with predicates', true],

@@ -14,10 +14,11 @@ A throw exits before starting another body execution. Break and return
 still leave the loop without another test.
 
 The rule here changes only while conditions. The matching
-[do-while subset](../optional-do-while-guard/README.md) is tested
+[do-while](../optional-do-while-guard/README.md) and
+[classic for](../optional-classic-for-guard/README.md) subsets are tested
 separately. The existing if rule, value-producing logical expressions,
-classic for, already-narrowed contexts and opaque or captured record
-access retain their previous lowering. No runtime or object layout changes.
+already-narrowed contexts and opaque or captured record access retain
+their previous lowering. No runtime or object layout changes.
 
 Run with the tools pinned in the [strict profile](../strict-profile/README.md):
 
