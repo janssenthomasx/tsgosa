@@ -10,14 +10,16 @@ slots, explicit null is still distinct from undefined.
 
 Argument expressions run once in caller order. Compatible aggregates
 are passed by their existing handle, so a later explicit argument's
-mutation is visible when the callee binds the pattern. Fresh literals
+write to a data field or an existing array element is visible to binding. Fresh literals
 can use the existing structural conversion. A layout-changing conversion
 of an existing argument is rejected rather than copying it before the
 later arguments run. Binding happens in parameter order, so an existing
 default on a later **ordinary** parameter can use the established leaves.
 
-This does not implement nested/rest/computed patterns, defaults inside a
-pattern or a default on the whole pattern, captured pattern leaves,
+Simple defaults on scalar leaves are covered by the
+[flat parameter defaults profile](../flat-parameter-defaults/README.md).
+This does not implement nested/rest/computed patterns, a default on the
+whole pattern, captured pattern leaves,
 nullable/unknown containers, tuple iterators, accessor-backed records,
 spread calls to these functions, or using such a function as a value.
 Those aren't covered by the flat data-and-layout contract. No array or

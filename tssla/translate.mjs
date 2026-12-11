@@ -15677,6 +15677,29 @@ function plainParameterRecord(ty) {
   return ty.k === 'obj' && ty.fields.every(f => f.symId == null && (!f.kind || f.kind === 'data')
     && plainParameterScalar(f.ty));
 }
+// A simple initializer is a scalar expression, or one direct call whose
+// operands cannot do further calls/writes after a throw. Keep compound
+// effects, dynamic calls, and closures out of the parameter prologue.
+function flatDefaultOperand(e) {
+  switch (e.type) {
+    case 'Literal': return e.value === null || ['number', 'boolean', 'string'].includes(typeof e.value);
+    case 'Identifier': return true;
+    case 'ParenthesizedExpression': return flatDefaultOperand(e.expression);
+    case 'UnaryExpression': return ['+', '-', '!'].includes(e.operator) && flatDefaultOperand(e.argument);
+    case 'BinaryExpression': return ['+', '-', '*', '/', '%'].includes(e.operator)
+      && flatDefaultOperand(e.left) && flatDefaultOperand(e.right);
+    case 'LogicalExpression': return e.operator === '??' && flatDefaultOperand(e.left) && flatDefaultOperand(e.right);
+    default: return false;
+  }
+}
+function flatParameterLeaf(leaf) {
+  if (leaf.type === 'Identifier') return { name: leaf.name };
+  if (leaf.type !== 'AssignmentPattern' || !isId(leaf.left)) return null;
+  const e = leaf.right;
+  if (!flatDefaultOperand(e) && !(e.type === 'CallExpression' && !e.optional
+      && isId(e.callee) && e.arguments.every(flatDefaultOperand))) return null;
+  return { name: leaf.left.name, initializer: e };
+}
 function flatParameterBindings(p) {
   const pat = p.bindingPattern;
   if (!pat.typeAnnotation) return null;
@@ -15684,19 +15707,36 @@ function flatParameterBindings(p) {
   if (pat.type === 'ArrayPattern' && p.ty.k === 'arr' && plainParameterScalar(p.ty.elem)) {
     for (const [index, el] of pat.elements.entries()) {
       if (!el) continue;
-      if (el.type !== 'Identifier') return null;
-      bindings.push({ name: el.name, index });
+      const leaf = flatParameterLeaf(el);
+      if (!leaf) return null;
+      bindings.push({ ...leaf, index });
     }
   } else if (pat.type === 'ObjectPattern' && plainParameterRecord(p.ty)) {
     for (const prop of pat.properties) {
-      if (prop.type !== 'Property' || prop.computed || prop.value.type !== 'Identifier') return null;
+      if (prop.type !== 'Property' || prop.computed) return null;
+      const leaf = flatParameterLeaf(prop.value);
+      if (!leaf) return null;
       const key = prop.key.type === 'Identifier' ? prop.key.name
         : prop.key.type === 'Literal' && ['string', 'number'].includes(typeof prop.key.value) ? String(prop.key.value) : null;
       if (key === null || findField(p.ty.fields, key) < 0) return null;
-      bindings.push({ name: prop.value.name, key });
+      bindings.push({ ...leaf, key });
     }
   }
   return bindings.length ? bindings : null;
+}
+function validateFlatParameterDefaultOrder(params) {
+  if (!params.some(p => p.flatBindings?.some(b => b.initializer))) return;
+  const ordered = params.flatMap(p => p.flatBindings || [{ name: p.name, initializer: p.def }]);
+  const pending = new Set(ordered.map(b => b.name));
+  const shadowsUndefined = pending.has('undefined');
+  for (const b of ordered) {
+    for (const n of walk(b.initializer)) {
+      if (isId(n) && (pending.has(n.name) || (shadowsUndefined && n.name === 'undefined'))) {
+        throw unsupported('PARAM_PATTERN', 'default refers to an unavailable parameter binding: ' + n.name);
+      }
+    }
+    pending.delete(b.name);
+  }
 }
 function flatParameterArg(c, v, p, arg) {
   const t = p.ty;
@@ -15720,7 +15760,7 @@ function flatParameterCaptures(node, params) {
   // Optional scalar bindings keep a separate presence slot. Until that
   // carrier is proven across capture boundaries, don't make such a leaf
   // a closure capture (conservatively reject references by name).
-  for (const root of [node.body, ...params.map(p => p.def)]) {
+  for (const root of [node.body, ...params.flatMap(p => [p.def, ...(p.flatBindings || []).map(b => b.initializer)])]) {
     for (const fn of walk(root)) {
       if (['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression', 'ObjectMethod'].includes(fn.type)) {
         for (const n of walk(fn)) if (isId(n) && leaves.has(n.name)) return true;
@@ -22209,7 +22249,7 @@ export function excClearStr(c) {
   // pointer behind.
   c.ins('store rt+' + (rtSlot('exc:str') * 8) + ', 0 as ptr');
 }
-export function excRouteIfThrown(c, v) {
+export function excRouteIfThrown(c, v, alsoDrop = []) {
   // Called right after evaluating a value that is about to be returned or
   // stored. If the exception flag is set, v is dropped and control routes
   // to the innermost unwind block (or bails); otherwise emission continues
@@ -22223,6 +22263,7 @@ export function excRouteIfThrown(c, v) {
     c.fn.br(f.reg, Lth, Lnorm);
     c.fn.block(Lth);
     if (v) c.dropV(v);
+    for (const r of alsoDrop) c.ins('!' + r);
     c.fn.jmp(top.unwind);
     c.fn.block(Lnorm);
     return;
@@ -22234,6 +22275,7 @@ export function excRouteIfThrown(c, v) {
   c.fn.br(f.reg, Lb, Lnorm);
   c.fn.block(Lb);
   if (v) c.dropV(v);
+  for (const r of alsoDrop) c.ins('!' + r);
   c._excBailing = true;
   excBail(c);
   c._excBailing = false;
@@ -22887,9 +22929,10 @@ export function isUndefCond(c, val) {
   if (val.ty.k === 'null' || val.ty.k === 'undef') { const r = c.fresh('r'); c.ins(r + ' = 1'); return r; }
   return absentCond(c, val, 'undefined');
 }
-export function applyDefault(c, val, defNode, ty) {
+export function applyDefault(c, val, defNode, ty, liveParameterRegs = null) {
   if (!defNode) return val;
-  const cond = isUndefCond(c, val);
+  const raw = val.ty.k === 'lit' ? { ...val, ty: val.ty.base } : val;
+  const cond = liveParameterRegs ? absentCond(c, raw, 'undefined') : isUndefCond(c, val);
   const slot = c.fresh('s'); c.ins(slot + ' = stack_alloc 8');
   const pslot = ty.k === 'opt' ? (() => { const s = c.fresh('s'); c.ins(s + ' = stack_alloc 8'); return s; })() : null;
   const inner = ty.k === 'opt' ? ty.inner : ty;
@@ -22898,6 +22941,15 @@ export function applyDefault(c, val, defNode, ty) {
   c.fn.block(Lt);
   c.dropV(val);
   let dv = genExpr(c, defNode);
+  if (liveParameterRegs) {
+    const own = dv.ty.k === 'opt' ? dv.ty.inner : dv.ty;
+    const nullish = own.k === 'null' || own.k === 'undef';
+    if ((nullish && ty.k !== 'opt') || (!nullish && scalarKind(own) !== scalarKind(inner))
+        || (dv.ty.k === 'opt' && ty.k !== 'opt')) {
+      throw unsupported('PARAM_PATTERN', 'default result does not fit the scalar parameter binding');
+    }
+    excRouteIfThrown(c, dv, liveParameterRegs);
+  }
   dv = c.coerce(dv, ty);
   c.ins('store ' + slot + '+0, ' + dv.reg + ' as ' + saTy(inner));
   c.ins('!' + dv.reg);
@@ -23365,6 +23417,7 @@ export function buildFunction(job) {
   if (flatParameterCaptures(node, fnTy.params)) {
     throw unsupported('PARAM_PATTERN', 'destructured parameter binding captured by a nested function');
   }
+  validateFlatParameterDefaultOrder(fnTy.params);
   const saParams = ['rt: ptr', 'env: ptr', 'self: ptr'];
   const argRegs = [];
   fnTy.params.forEach((p, i) => {
@@ -23388,12 +23441,14 @@ export function buildFunction(job) {
     const regs = argRegs[i];
     if (p.flatBindings) {
       const src = { reg: regs[0], ty: p.ty };
+      const live = [src.reg, ...argRegs.slice(i + 1).flat()];
       for (const b of p.flatBindings) {
         // Array reads preserve bounds/hole absence and optional field reads
         // preserve the stored presence word. Neither changes the argument ABI.
-        const v = b.index !== undefined
+        let v = b.index !== undefined
           ? arrIndexRead(c, src, src.ty, { reg: c.constF64(b.index), ty: NUM })
           : extractField(c, src, b.key);
+        if (b.initializer) v = applyDefault(c, v, b.initializer, v.ty, live);
         c.storeVar(c.allocVar(b.name, v.ty), v);
       }
       c.dropV(src);
