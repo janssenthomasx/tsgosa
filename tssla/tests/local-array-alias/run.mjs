@@ -30,6 +30,10 @@ for (const [file, purpose] of [
   ['boolean-insert.ts', 'boolean aliases share growth from an index write, unshift and splice'],
   ['boolean-controls.ts', 'boolean in-capacity writes, independent arrays and mutable rebinding stay distinct'],
   ['boolean-carrier-controls.ts', 'boolean field and no-growth parameter behavior stay unchanged'],
+  ['string-grow.ts', 'string aliases retain identity, empty and UTF-8 values across repeated growth in either direction'],
+  ['string-insert.ts', 'string aliases share growth from an index write, unshift and splice'],
+  ['string-controls.ts', 'string in-capacity writes, independent arrays and mutable rebinding stay distinct'],
+  ['string-carrier-controls.ts', 'string field and no-growth parameter behavior stay unchanged'],
 ]) {
   test(purpose, () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'tssla-array-alias-'));

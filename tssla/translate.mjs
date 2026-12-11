@@ -22912,6 +22912,7 @@ export function declarePatternOnly(c, pattern, srcTy) {
 
 function localArrayLiteralElement(n, elemKind) {
   if (elemKind === 'bool') return n?.type === 'Literal' && typeof n.value === 'boolean';
+  if (elemKind === 'str') return n?.type === 'Literal' && typeof n.value === 'string';
   return !!n && ((n.type === 'Literal' && typeof n.value === 'number')
     || (n.type === 'UnaryExpression' && (n.operator === '+' || n.operator === '-')
       && n.argument.type === 'Literal' && typeof n.argument.value === 'number'));
@@ -22929,12 +22930,13 @@ function localArraySlotBindings(body) {
       if (!isId(d.id) || !d.init || byName.has(d.id.name)) continue;
       const annotation = d.id.typeAnnotation?.typeAnnotation;
       const keyword = annotation?.type === 'TSArrayType' ? annotation.elementType.type : null;
-      const annotatedKind = keyword === 'TSNumberKeyword' ? 'num' : keyword === 'TSBooleanKeyword' ? 'bool' : null;
+      const annotatedKind = keyword === 'TSNumberKeyword' ? 'num' : keyword === 'TSBooleanKeyword' ? 'bool'
+        : keyword === 'TSStringKeyword' ? 'str' : null;
       if (annotation && !annotatedKind) continue;
       let group = isId(d.init) ? byName.get(d.init.name) : null;
       if (group && annotatedKind && group.elemKind !== annotatedKind) continue;
-      // The typed boolean path shares the same backing-pointer slot and
-      // eight-byte element stride; its literal payloads remain ordinary i64.
+      // All three literal paths share the backing-pointer slot and element
+      // stride; numeric, boolean and string payloads keep their own types.
       const elemKind = annotatedKind || 'num';
       if (!group && d.init.type === 'ArrayExpression' && (annotation || d.init.elements.length)
           && d.init.elements.every(n => localArrayLiteralElement(n, elemKind))) {

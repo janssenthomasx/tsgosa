@@ -1,4 +1,4 @@
-# Local numeric and boolean array aliases
+# Local numeric, boolean and string array aliases
 
 ```sh
 TSSLA_TOOLS=/absolute/path/to/parser-tools SA_BIN=/absolute/path/to/sa \
@@ -13,9 +13,10 @@ TypeScript source and the executable built through `translate.mjs` and
 Arrays still use the existing pointer to a length/capacity/element buffer.
 Growth may replace that pointer. A named function can now share one local
 slot for a non-escaping alias group: a direct function-body `const` initialized
-with a dense numeric array literal (typed `number[]` or inferred) or a dense
-array of boolean literals explicitly typed `boolean[]`, followed by direct
-matching `const` aliases in that function body. This makes growth
+with a dense numeric array literal (typed `number[]` or inferred), a dense
+literal array explicitly typed `boolean[]`, or a dense literal array explicitly
+typed `string[]`, followed by direct matching `const` aliases in that function
+body. This makes growth
 visible through either binding, including transitive aliases, without
 changing the array layout, function signatures, or the boxed value ABI.
 
