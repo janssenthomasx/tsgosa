@@ -17,9 +17,11 @@ member or local facts are assumed in the arms or after an early exit; a
 later call can change an earlier tested field. Boolean producing tests
 are not used as a substitute for JavaScript's operand-valued && or ||.
 
-Value-producing logical expressions, other statement contexts, opaque or
-captured record receivers, dynamic keys, indirect calls and calls with
-arguments use their previous lowering and refusal rules.
+The [matching while subset](../optional-while-guard/README.md) is verified
+separately. Value-producing logical expressions, other statement
+contexts, opaque or captured record receivers, dynamic keys, indirect
+calls and calls with arguments retain their previous lowering and refusal
+rules.
 
 Run with the tools pinned in the [strict profile](../strict-profile/README.md):
 

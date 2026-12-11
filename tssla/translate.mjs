@@ -22519,7 +22519,7 @@ export function genBlock(c, stmts) {
 }
 // Condition-only lowering for already representable scalar leaves. Never
 // build a merged JavaScript operand value just to test its truthiness.
-function scalarIfPredicatePlan(c, root) {
+function scalarPredicatePlan(c, root) {
   if (!c.scalarAssignmentEntry || c.scalarAssignmentEntry.typeParameters?.params.length) return null;
   // Preserve the ordinary lowering in a pre-existing narrowed context:
   // in particular a newly admitted predicate/callee cannot rely on old
@@ -22596,14 +22596,14 @@ function scalarIfPredicatePlan(c, root) {
   const plan = visit(root);
   return hasOption ? plan : null;
 }
-function emitScalarIfPredicate(c, plan, whenTrue, whenFalse) {
-  if (plan.op === '!') { emitScalarIfPredicate(c, plan.input, whenFalse, whenTrue); return; }
+function emitScalarPredicate(c, plan, whenTrue, whenFalse) {
+  if (plan.op === '!') { emitScalarPredicate(c, plan.input, whenFalse, whenTrue); return; }
   if (plan.op === '&&' || plan.op === '||') {
     const rhs = c.newLabel('IGR');
-    if (plan.op === '&&') emitScalarIfPredicate(c, plan.left, rhs, whenFalse);
-    else emitScalarIfPredicate(c, plan.left, whenTrue, rhs);
+    if (plan.op === '&&') emitScalarPredicate(c, plan.left, rhs, whenFalse);
+    else emitScalarPredicate(c, plan.left, whenTrue, rhs);
     c.fn.block(rhs);
-    emitScalarIfPredicate(c, plan.right, whenTrue, whenFalse);
+    emitScalarPredicate(c, plan.right, whenTrue, whenFalse);
     return;
   }
   let v;
@@ -22702,14 +22702,14 @@ export function genStmt(c, st) {
     }
     case 'ReturnStatement': genReturn(c, st); return;
     case 'IfStatement': {
-      const plan = scalarIfPredicatePlan(c, st.test);
+      const plan = scalarPredicatePlan(c, st.test);
       const t = plan ? null : genExpr(c, st.test);
       const cond = t && (t.ty.k === 'union' ? truthyTagged(c, t) : c.truthy(t));
       const Lt = c.newLabel('IT'), Lf = c.newLabel('IF'), Le = c.newLabel('IE');
       const hasElse = !!st.alternate;
       if (plan) {
         (c.predicateOnlyIfs ||= new WeakSet()).add(st);
-        emitScalarIfPredicate(c, plan, Lt, Lf);
+        emitScalarPredicate(c, plan, Lt, Lf);
       } else c.fn.br(cond, Lt, Lf);
       // An earlier operand being true is not an enduring fact: later
       // operands and either arm can have side effects on other values.
@@ -22727,9 +22727,15 @@ export function genStmt(c, st) {
       const Lc = c.newLabel('WC'), Lb = c.newLabel('WB'), Le = c.newLabel('WE'), LeT = c.newLabel('WET');
       c.fn.jmp(Lc);
       c.fn.block(Lc);
-      const t = genExpr(c, st.test);
-      const cond = t.ty.k === 'union' ? truthyTagged(c, t) : c.truthy(t);
-      c.fn.br(cond, Lb, LeT);
+      const plan = scalarPredicatePlan(c, st.test);
+      // Both the back edge and continue revisit this test and load its
+      // actual operands. No narrowed facts or operand values reach the body.
+      if (plan) emitScalarPredicate(c, plan, Lb, LeT);
+      else {
+        const t = genExpr(c, st.test);
+        const cond = t.ty.k === 'union' ? truthyTagged(c, t) : c.truthy(t);
+        c.fn.br(cond, Lb, LeT);
+      }
       c.fn.block(Lb);
       c.loops.push({ breakTo: Le, continueTo: Lc, labels: takeLabels(c) });
       c.pushScope(); genStmt(c, st.body); c.popScope();
