@@ -21393,8 +21393,14 @@ export function genArrayLiteral(c, e, hintTy) {
   return { reg: arr, ty: arrT(elemTy), litElemTys };
 }
 
+// Explicit host-io only. Use the documented env/json handles for argv.
+// The Linux JSON helper can drop empty entries, so check the actual argc
+// before indexing; never guess which operand disappeared. Only an owned
+// string leaves the copy helper. Release child, document, then env buffer.
+// SA_JSON_KIND_STRING = 5, SA_JSON_KIND_ARRAY = 6; SA_STD_ERR_NOT_FOUND = 3.
 const HOST_PRELUDE = `
 @import "sa_std/env.sai"
+@import "sa_std/encoding/json.sai"
 @import "sa_std/fs.sai"
 @extern memchr(&s: ptr, c: i32, n: u64) -> ptr
 @extern memcmp(&a: ptr, &b: ptr, n: u64) -> i32
@@ -21422,151 +21428,287 @@ L_ENTRY:
     !len
     return s
 
-@const TSC_CMDLINE = utf8:"/proc/self/cmdline"
+@const TSC_ARG_INVALID = utf8:"sagrep: cannot decode command arguments\\n"
+@const TSC_ARG_MISMATCH = utf8:"sagrep: argv count mismatch; empty pattern or path cannot be located\\n"
 
-@__ts_host_cmdline() -> ptr:
+@__ts_host_arg_error(reason: i64) -> void:
 L_ENTRY:
-    hslot = stack_alloc 8
-    st = call @sa_std_fs_read_file(&TSC_CMDLINE, 18, 1048576, &hslot)
-    !st
-    fb = load hslot+0 as u64
-    fd = call @sa_fs_read_buffer_data(fb)
-    fl = call @sa_fs_read_buffer_len(fb)
-    s = call @__ts_host_str_from(fd, fl)
-    !fd
-    !fl
-    !fb
-    return s
+    mismatch = eq reason, 2
+    !reason
+    br mismatch -> L_COUNT, L_INVALID
+L_COUNT:
+    !mismatch
+    wc = call @write(2, &TSC_ARG_MISMATCH, 69)
+    !wc
+    jmp L_FAIL
+L_INVALID:
+    !mismatch
+    wi = call @write(2, &TSC_ARG_INVALID, 40)
+    !wi
+    jmp L_FAIL
+L_FAIL:
+    call @exit(2)
+    return
 
 @__ts_host_argc() -> i64:
 L_ENTRY:
-    cmd = call @__ts_host_cmdline()
-    len = load cmd+0 as u64
-    body = ptr_add cmd, 8
-    cnt_slot = stack_alloc 8
-    store cnt_slot+0, 0 as i64
-    i_slot = stack_alloc 8
-    store i_slot+0, 0 as u64
-    jmp L_ACLOOP
-L_ACLOOP:
-    i = load i_slot+0 as u64
-    more = ult i, len
-    br more -> L_ACBODY, L_ACDONE
-L_ACBODY:
-    !more
-    p = ptr_add body, i
-    ch = load p+0 as u8
-    !p
-    isnul = eq ch, 0
-    !ch
-    br isnul -> L_ACINC, L_ACNEXT
-L_ACINC:
-    cnt = load cnt_slot+0 as i64
-    ncnt = add cnt, 1
-    store cnt_slot+0, ncnt as i64
-    !ncnt
-    !cnt
-    jmp L_ACNEXT
-L_ACNEXT:
-    !isnul
-    ni = add i, 1
-    store i_slot+0, ni as u64
-    !ni
-    !i
-    jmp L_ACLOOP
-L_ACDONE:
-    !more
-    !i
-    !body
-    !len
-    !cmd
-    r = load cnt_slot+0 as i64
-    return r
+    n = call @sa_env_argc()
+    good = ugt n, 0
+    br good -> L_COUNT, L_INVALID
+L_INVALID:
+    !good
+    !n
+    call @__ts_host_arg_error(1)
+    return 0
+L_COUNT:
+    !good
+    count = bitcast n as i64
+    !n
+    return count
+
+@__ts_host_arg_copy(child: u64, out: ptr) -> i64:
+L_ENTRY:
+    kind = call @sa_json_kind(child)
+    isstring = eq kind, 5
+    !kind
+    br isstring -> L_STRING, L_INVALID
+L_INVALID:
+    !isstring
+    !child
+    !out
+    return 1
+L_STRING:
+    !isstring
+    n = call @sa_json_string_len(child)
+    empty = eq n, 0
+    br empty -> L_EMPTY, L_BYTES
+L_EMPTY:
+    !empty
+    !n
+    !child
+    e = call @__ts_str_empty()
+    store out+0, e as ptr
+    !e
+    !out
+    return 0
+L_BYTES:
+    !empty
+    data = call @sa_json_string_ptr(child)
+    bits = bitcast data as u64
+    valid = ne bits, 0
+    !bits
+    br valid -> L_COPY, L_NULL
+L_NULL:
+    !valid
+    !data
+    !n
+    !child
+    !out
+    return 1
+L_COPY:
+    !valid
+    value = call @__ts_host_str_from(data, n)
+    !data
+    !n
+    !child
+    store out+0, value as ptr
+    !value
+    !out
+    return 0
+
+@__ts_host_arg_lookup(doc: u64, count: u64, index: u64, out: ptr) -> i64:
+L_ENTRY:
+    kind = call @sa_json_kind(doc)
+    array = eq kind, 6
+    !kind
+    br array -> L_COUNT, L_BADKIND
+L_BADKIND:
+    !array
+    jmp L_BAD
+L_COUNT:
+    !array
+    slot = stack_alloc 8
+    counted = call @sa_json_value_count(doc, &slot)
+    ok = eq counted, 0
+    !counted
+    br ok -> L_LENGTH, L_BADCOUNT
+L_BADCOUNT:
+    !ok
+    jmp L_BAD
+L_BAD:
+    !doc
+    !count
+    !index
+    !out
+    return 1
+L_LENGTH:
+    !ok
+    n = load slot+0 as u64
+    same = eq n, count
+    !n
+    !count
+    br same -> L_GET, L_MISMATCH
+L_MISMATCH:
+    !same
+    !doc
+    !index
+    !out
+    return 2
+L_GET:
+    !same
+    child_slot = stack_alloc 8
+    st = call @sa_json_array_get(doc, index, &child_slot)
+    !index
+    !doc
+    got = eq st, 0
+    !st
+    br got -> L_FOUND, L_GETERR
+L_GETERR:
+    !got
+    !out
+    return 1
+L_FOUND:
+    !got
+    child = load child_slot+0 as u64
+    valid = ne child, 0
+    br valid -> L_COPY, L_NULL
+L_NULL:
+    !valid
+    !child
+    !out
+    return 1
+L_COPY:
+    !valid
+    status = call @__ts_host_arg_copy(child, out)
+    !out
+    release = call @sa_json_free(^child)
+    rc = load release+0 as i32
+    !release
+    closed = eq rc, 0
+    !rc
+    br closed -> L_DONE, L_CLOSEERR
+L_CLOSEERR:
+    !closed
+    !status
+    return 1
+L_DONE:
+    !closed
+    return status
+
+@__ts_host_arg_decode(buf: u64, count: u64, index: u64, out: ptr) -> i64:
+L_ENTRY:
+    n = call @sa_env_buffer_len(buf)
+    data = call @sa_env_buffer_data(buf)
+    bits = bitcast data as u64
+    valid = ne bits, 0
+    !bits
+    nonempty = ugt n, 0
+    ready = and valid, nonempty
+    !valid
+    !nonempty
+    br ready -> L_PARSE, L_NULL
+L_NULL:
+    !ready
+    !data
+    !n
+    !buf
+    jmp L_BAD
+L_PARSE:
+    !ready
+    doc = call @sa_json_parse(&data, n)
+    !data
+    !n
+    !buf
+    parsed = ne doc, 0
+    br parsed -> L_OPEN, L_INVALID
+L_INVALID:
+    !parsed
+    !doc
+    jmp L_BAD
+L_BAD:
+    !count
+    !index
+    !out
+    return 1
+L_OPEN:
+    !parsed
+    status = call @__ts_host_arg_lookup(doc, count, index, out)
+    !out
+    !count
+    !index
+    release = call @sa_json_free(^doc)
+    rc = load release+0 as i32
+    !release
+    closed = eq rc, 0
+    !rc
+    br closed -> L_DONE, L_CLOSEERR
+L_CLOSEERR:
+    !closed
+    !status
+    return 1
+L_DONE:
+    !closed
+    return status
 
 @__ts_host_argv(idx: i64) -> ptr:
 L_ENTRY:
-    cmd = call @__ts_host_cmdline()
-    len = load cmd+0 as u64
-    body = ptr_add cmd, 8
-    cur_slot = stack_alloc 8
-    store cur_slot+0, 0 as i64
-    start_slot = stack_alloc 8
-    store start_slot+0, 0 as u64
-    i_slot = stack_alloc 8
-    store i_slot+0, 0 as u64
-    jmp L_AVLOOP
-L_AVLOOP:
-    i = load i_slot+0 as u64
-    more = ule i, len
-    br more -> L_AVBODY, L_AVDONE
-L_AVBODY:
-    !more
-    atnul = eq i, len
-    br atnul -> L_AVEND, L_AVCHK
-L_AVCHK:
-    !atnul
-    p = ptr_add body, i
-    ch = load p+0 as u8
-    !p
-    isnul = eq ch, 0
-    !ch
-    br isnul -> L_AVEND2, L_AVNEXT
-L_AVNEXT:
-    !isnul
-    ni = add i, 1
-    store i_slot+0, ni as u64
-    !ni
-    !i
-    jmp L_AVLOOP
-L_AVEND:
-    !atnul
-    jmp L_AVSEG
-L_AVEND2:
-    !isnul
-    jmp L_AVSEG
-L_AVSEG:
-    cur = load cur_slot+0 as i64
-    want = eq cur, idx
-    br want -> L_AVTAKE, L_AVSKIP
-L_AVSKIP:
-    !want
-    ncur = add cur, 1
-    store cur_slot+0, ncur as i64
-    !ncur
-    !cur
-    nstart = add i, 1
-    store start_slot+0, nstart as u64
-    !nstart
-    ni2 = add i, 1
-    store i_slot+0, ni2 as u64
-    !ni2
-    !i
-    jmp L_AVLOOP
-L_AVTAKE:
-    !want
-    !cur
-    start = load start_slot+0 as u64
-    seglen = sub i, start
-    src = ptr_add body, start
-    !start
-    out = call @__ts_host_str_from(src, seglen)
-    !src
-    !seglen
-    !i
-    !body
-    !len
-    !cmd
+    argc = call @__ts_host_argc()
+    count = bitcast argc as u64
+    !argc
+    index = bitcast idx as u64
     !idx
-    return out
-L_AVDONE:
-    !more
-    !i
-    !body
-    !len
-    !cmd
-    !idx
+    inbounds = ult index, count
+    br inbounds -> L_OPEN, L_OOB
+L_OOB:
+    !inbounds
+    !count
+    !index
+    jmp L_EMPTY
+L_OPEN:
+    !inbounds
+    buf = call @sa_env_args_json()
+    opened = ne buf, 0
+    br opened -> L_READ, L_OPENERR
+L_OPENERR:
+    !opened
+    !buf
+    !count
+    !index
+    jmp L_FAIL
+L_READ:
+    !opened
+    out = stack_alloc 8
+    status = call @__ts_host_arg_decode(buf, count, index, out)
+    !count
+    !index
+    rc = call @sa_env_buffer_free(^buf)
+    closed = eq rc, 0
+    !rc
+    br closed -> L_STATUS, L_CLOSEERR
+L_CLOSEERR:
+    !closed
+    !status
+    jmp L_FAIL
+L_STATUS:
+    !closed
+    ok = eq status, 0
+    br ok -> L_DONE, L_BAD
+L_BAD:
+    !ok
+    call @__ts_host_arg_error(status)
+    !status
+    jmp L_EMPTY
+L_FAIL:
+    call @__ts_host_arg_error(1)
+    jmp L_EMPTY
+L_EMPTY:
     e = call @__ts_str_empty()
     return e
+L_DONE:
+    !ok
+    !status
+    value = load out+0 as ptr
+    return value
 
 @__ts_host_is_dir(path: ptr) -> i64:
 L_ENTRY:

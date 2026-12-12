@@ -1,0 +1,207 @@
+{
+  "base": "cd9c68523d6b16a4ba9478aa1d940a1325371a22",
+  "base_tree": "71a169d4e86ba09a0daeb0e7bb503da5fd1008fe",
+  "route": "opt-in Linux TSA -> SA -> native. TSA never invokes the SLA plugin.",
+  "performance": false,
+  "versions": {
+    "node": "24.22.3",
+    "typescript": "6.0.3",
+    "zig": "0.17.1",
+    "rg": "15.2.0",
+    "grep": "3.11",
+    "bgrep_smoke_only": "0.1.5"
+  },
+  "tools": {
+    "sci": {
+      "commit": "ca28dc0f160e1bc2211a0badae6b26ecb5deff2c",
+      "tree": "a00eebee55f19736a9ed96fa5b8201cd7855501b"
+    },
+    "sa": "effaecfeb6652876629be46efab649efb3b6a5439724dfe4839603c9c154adf0",
+    "std": "bc6905daf8527484c136e16bd99983cf4ce58216e8ebf25caef2b4c92a13d366",
+    "zig": "58959f01285c05a74276f09327b551d42ed6006bf325a78dc661a024e314987b",
+    "llvm": "436887791de0478d72c8323be99df69d6d0cf82745e5abec79d5e0374f4df560",
+    "icuuc": "ddc5bb9c75554ca3ab7c5dab7f837f276d7914ebc33683ef0a541eb3d9620b4d",
+    "icudata": "bcc988c2d953e23b782e6d4d3945e8fea71810b3dfbf9902ac2671360aad80ed"
+  },
+  "unused_plugin": {
+    "commit": "a274cb8a2dbd431acf975f80865814011b26330a",
+    "tree": "f35b644fe221144349060bc3652e6b84052cd88e"
+  },
+  "build": {
+    "tssla_bridge.node": "b24b34ad1df73222e137b60f263ff8b122de00734cd9ff973bed4f20a0b535fa",
+    "map-tsrs-type.mjs": "92a495f08293c022395bd71a338e9bd00ed1254dd7d2eda4590f4456a39c3007",
+    "repr.mjs": "c42bce9edc0a9a8be38c7126542d9cfc6cfbec544d841a5b5612f6756e336df6",
+    "translate.mjs": "a7a427a07d7738c3f3031a6048beda4c0bb45ea8067ede739eabe379776612b6",
+    "sagrep.ts": "3969a584141990e6b6d9643bf132ef3753470af4b31f51a7f4a86e68ae778d73",
+    "tests/host-io/guard.mjs": "94de108e157dcb57d41b2ab881d2eceb71d6aa0cff1e4f6039f454d422ae3025",
+    "sa": "effaecfeb6652876629be46efab649efb3b6a5439724dfe4839603c9c154adf0",
+    "node": "acbe4b8d9153b841ed0697cbfc4f93e767386620edb745ab9358306c0a6f31aa",
+    "typescript": "8d5fa5bd883fec0979fc2004f1fe1d99aef40570155d550eadc0b03b55513bf0",
+    "rg": "e62198eb19b136b88c330af83647b5a962cb99b6b1f066758568f12de1974849",
+    "grep": "bd6686bf7a650a9717fd7e73fdb07dc63b70547a1da41bce093c56df937a66eb",
+    "phases": {
+      "guard": 0,
+      "strict": 0,
+      "emit": 0,
+      "check": 0,
+      "build": 0
+    },
+    "sagrep.sa": "372e28d617ef08bdb4a0e7eb1c18e39cd4c34706e4cf7ce5123a1f24ba961e6f",
+    "sagrep-tsa": "24ea57348320614e1597abe9d75dd244f1489fc8790dc7ea2467dd3aec1c4ee7"
+  },
+  "tests": {
+    "files.py": "9a87e9709639fd07c3eb8542a5e770077acbb0bf7152b0e30b3f82f4b7fdc522",
+    "argv.py": "d6f4bef9ee61e69db59241102236dd047a8874c786a232eb00bc620a63f3c935",
+    "guard.mjs": "94de108e157dcb57d41b2ab881d2eceb71d6aa0cff1e4f6039f454d422ae3025"
+  },
+  "listing_only_regression": {
+    "tree": "4a636718aa65f300e9ccd9d5d246853dec1f1e86",
+    "sa": "f823e67728291204a99b4ca436575c8c345cbc346e97d2ffe7fa555b4b3fee83",
+    "binary": "d7595e54c3640a88272ed2999cb1429fa1b9d2354483afcba411bafb39b17d3d",
+    "formal_receipt_sha256": "458f06af7805fa6612947ec7cd16ff4946f6e02d22cca3a0cd0ba78801b2d1c6",
+    "processes": 101
+  },
+  "formal_correctness": {
+    "sala": "fb058a32d577b00ed0da4468dae0a2191d05ecfb",
+    "verify_sha256": "bab22ba95e8ddf3dc6133e541e51c927b033147d61869af1d151c78dde2d6686",
+    "sci": "20e6e650cde5887386c30d4912c1caec206a98fb",
+    "sci_tree": "0e3bf2dd9289f1327a13931f0d4ef18230989b6e",
+    "files": 525,
+    "internal_symlinks": 1,
+    "status": "pass",
+    "failed": [],
+    "summary": [
+      "sagrep-tsa: 21 small grep comparisons and 5 specification cases passed",
+      "sagrep-tsa: 7 byte-for-byte three-way small comparisons passed",
+      "sagrep-tsa: 'allocator' sci src three-way sorted diff empty (12241 lines)",
+      "sagrep-tsa: 'pub fn' sci src three-way sorted diff empty (4375 lines)",
+      "sagrep-tsa: 'error.OutOfMemory' sci src three-way sorted diff empty (182 lines)",
+      "sagrep-tsa: -l and --files sorted comparisons passed",
+      "sagrep-tsa: large-file split, match order and late NUL passed"
+    ],
+    "processes": 101,
+    "by_tool": {
+      "grep": 38,
+      "tsa": 46,
+      "rg": 17
+    },
+    "receipt_sha256": "64a7f2094dfa72b1724b3e3ba93e07f32cf79f0a152a9438b24690277e86fd24"
+  },
+  "gate_receipts": {
+    "mini": {
+      "cases": [
+        "count",
+        "empty_file",
+        "files",
+        "high",
+        "insensitive",
+        "list",
+        "literal",
+        "low",
+        "no_match",
+        "option_barrier",
+        "recursive",
+        "small",
+        "stdin"
+      ],
+      "passed": 13,
+      "sha256": "6154ec33ddd2614b1d536591c50bafdf7ccfc227737f5527511b83121e2fe292"
+    },
+    "base": {
+      "cases": [
+        "barrier",
+        "case_fold",
+        "count",
+        "dash_path",
+        "empty_file",
+        "empty_pattern",
+        "leading_dash",
+        "list",
+        "list_count",
+        "literal",
+        "no_match",
+        "plain",
+        "stdin"
+      ],
+      "passed": 13,
+      "sha256": "e47f2e5dc909a5aa22946e701c141e315c9de721e49f46be9d067e309d47d87d"
+    },
+    "argv": {
+      "cases": [
+        "barrier_filename",
+        "count_list",
+        "count_then_list",
+        "dash_filename",
+        "dash_literal",
+        "dash_mixed",
+        "empty_after_barrier",
+        "list_miss",
+        "list_stdin",
+        "list_then_count",
+        "miss_after_barrier",
+        "missing_pattern",
+        "unknown_option"
+      ],
+      "passed": 13,
+      "sha256": "4352daf0f1398ff9bfc995665f82b1efae48f0742b84438f0971f89c532390d5"
+    },
+    "files": {
+      "cases": [
+        "barrier",
+        "empty",
+        "empty-then-file",
+        "empty-then-missing",
+        "explicit-file",
+        "list-directory-mixed",
+        "missing",
+        "mixed-good-first",
+        "mixed-good-last",
+        "single-dir",
+        "twice"
+      ],
+      "passed": 11,
+      "sha256": "3e7ed3e82f3dd606f4cb5e632ae70348452b9647b985e0b44de8291bcfab6539",
+      "special": [
+        "link",
+        "pipe"
+      ]
+    },
+    "witness": {
+      "cases": [
+        "empty-after-barrier",
+        "empty-list",
+        "empty-mixed",
+        "empty-path",
+        "empty-pattern",
+        "empty-twice",
+        "missing",
+        "one",
+        "ordinary",
+        "quote",
+        "slash",
+        "space",
+        "two",
+        "unicode",
+        "zero"
+      ],
+      "passed": 15,
+      "sha256": "c9d04252fe1155e033e2827a338cd781e7bed80a2f47e071fec6a1a1a77c01f8"
+    }
+  },
+  "ordinary_default": {
+    "count": 7,
+    "sha256": "8241eb65dba79a35e674ce89d4ca6429fdd5d7f3ad81bd52f930d7e2321bcd75"
+  },
+  "original_listing": {
+    "binary": "6db190490110cc841f52809bed9aeefa1271ee0e2eac2b8dfa270ce0e9df1563",
+    "discrepancies": [
+      "missing",
+      "empty",
+      "mixed-good-first",
+      "mixed-good-last",
+      "empty-then-missing",
+      "list-directory-mixed"
+    ]
+  },
+  "smoke_bgrep_sha256": "6f4379f3238f487cb20c01f5bc1b5eee7b3c60d0a0564e5b427642eaeb4928f3"
+}
