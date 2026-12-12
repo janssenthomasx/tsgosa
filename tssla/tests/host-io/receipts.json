@@ -1,0 +1,272 @@
+{
+  "sala": "fb058a32d577b00ed0da4468dae0a2191d05ecfb",
+  "verify_sha256": "bab22ba95e8ddf3dc6133e541e51c927b033147d61869af1d151c78dde2d6686",
+  "sci": "20e6e650cde5887386c30d4912c1caec206a98fb",
+  "sci_tree": "0e3bf2dd9289f1327a13931f0d4ef18230989b6e",
+  "scope": "only correctness(), no performance run",
+  "files": 525,
+  "internal_symlinks": 1,
+  "binary": "6db190490110cc841f52809bed9aeefa1271ee0e2eac2b8dfa270ce0e9df1563",
+  "status": "pass",
+  "failed": [],
+  "summary": [
+    "sagrep-tsa: 21 small grep comparisons and 5 specification cases passed",
+    "sagrep-tsa: 7 byte-for-byte three-way small comparisons passed",
+    "sagrep-tsa: 'allocator' sci src three-way sorted diff empty (12241 lines)",
+    "sagrep-tsa: 'pub fn' sci src three-way sorted diff empty (4375 lines)",
+    "sagrep-tsa: 'error.OutOfMemory' sci src three-way sorted diff empty (182 lines)",
+    "sagrep-tsa: -l and --files sorted comparisons passed",
+    "sagrep-tsa: large-file split, match order and late NUL passed"
+  ],
+  "processes": 101,
+  "receipt_sha256": "91f99b3c5b43419c3be7898027b0efff6e4a5344a01bd25aa2dc4dc30333467e",
+  "tools": {
+    "go": "1.24.13",
+    "node": "24.22.3",
+    "tsc": "6.0.3",
+    "gnu": "3.11",
+    "rg": "15.2.0"
+  },
+  "bridge_sha256": "b24b34ad1df73222e137b60f263ff8b122de00734cd9ff973bed4f20a0b535fa",
+  "sa_sha256": "f823e67728291204a99b4ca436575c8c345cbc346e97d2ffe7fa555b4b3fee83",
+  "fork_base": "0cf1b6a0cb7192007c1a18569cf916ada4bf6850",
+  "source": "bd987169b29f4638a7fd64dcaa9386036433fbd8",
+  "normal_controls": [
+    {
+      "name": "ordinary",
+      "source": "85323118d9760ebe42c0a05fafe252071ed7e81ed3698f164f3531c22ea7dc0e",
+      "p40": "a7ecc582ed6080800d1e16d4f2419625be2c0e2328bf948b24e3876049be87fe",
+      "candidate": "a7ecc582ed6080800d1e16d4f2419625be2c0e2328bf948b24e3876049be87fe"
+    },
+    {
+      "name": "host-local",
+      "source": "ef296bcb2e4baf5f36204c01e7069df54c0cadc1fd01543763538f70fdc5d32e",
+      "p40": "3ae99bf95464e0c08ff3b5a20ad4d0815d410165dfc0d0f670581475cbef1528",
+      "candidate": "3ae99bf95464e0c08ff3b5a20ad4d0815d410165dfc0d0f670581475cbef1528"
+    },
+    {
+      "name": "host-shadow",
+      "source": "35b9ed0d716d9ba9a582eb5a3ca075c0c7f916229811274c9629d1321c9e80ef",
+      "p40": "7b45ba61182502c41515c01626d89b7448f742e22aa5735837e658b9a2057537",
+      "candidate": "7b45ba61182502c41515c01626d89b7448f742e22aa5735837e658b9a2057537"
+    },
+    {
+      "name": "host-prefix",
+      "source": "b3d27bc80c70e150a81a2c97a3e03fbda536650b8be6261b105510dc8513abf0",
+      "p40": "ce5f02b26897f8248de8e06e5bac75485cfc870b7c9b81fecbec9162daa06741",
+      "candidate": "ce5f02b26897f8248de8e06e5bac75485cfc870b7c9b81fecbec9162daa06741"
+    },
+    {
+      "name": "own-presence",
+      "source": "75be9f1a4f0632a15928ee8a9cd7aa1b270cbeb1c55020b3809bd69bac6140dc",
+      "p40": "3e7150d3fa985dc92108ad767d7e976ddb31faf66d14ec44e22f4d5f07906a69",
+      "candidate": "3e7150d3fa985dc92108ad767d7e976ddb31faf66d14ec44e22f4d5f07906a69"
+    },
+    {
+      "name": "keys-and-types",
+      "source": "59979d72dc5ccee017582cce066ca35c8f89b53ebf6592143dfb8215c593030d",
+      "p40": "2a507ce8bb2a69adf11211fb8ba770e7441e7cb440164e9422d24dfc4340114d",
+      "candidate": "2a507ce8bb2a69adf11211fb8ba770e7441e7cb440164e9422d24dfc4340114d"
+    },
+    {
+      "name": "effectful-key-and-receiver",
+      "source": "5b94365cdfd136cf3c5783da926c4a7ddce5936c6752cbae3add3bc5132e410e",
+      "p40": "f3b89122589da0c4a4d3a5d4fa6756942f862777edfcfaea6b71758cbf5cbb00",
+      "candidate": "f3b89122589da0c4a4d3a5d4fa6756942f862777edfcfaea6b71758cbf5cbb00"
+    }
+  ],
+  "guard": {
+    "stdout": "host-io guard: ok\n",
+    "stderr": "",
+    "rc": 0
+  },
+  "source_files": {
+    "sagrep.ts": "f7b1f919757fbaaad060d392b9fd975b6053e2b6865fff104bbd2ef4e76d5ce3",
+    "guard.mjs": "94de108e157dcb57d41b2ab881d2eceb71d6aa0cff1e4f6039f454d422ae3025"
+  },
+  "translator_sha256": "a44dbedce8954c636dfd7fce7a5c047dc2bef08c04a09f7baef6ccaa32e91fcc",
+  "snapshots": {
+    "before": {
+      "demo_sha256": "122abd3a9ba237caedca26d6e00f9eb3fb798ca45f1a3e8b893ec82462d8c453",
+      "binary_sha256": "4cd0287987ad466be9824c20ae0e56e8a47fe02ef815b83dc955db1b1cc49f96",
+      "sa_text_sha256": "97da7b733342b24e6e6ecef6af8a883a299b90e3035833c59e8b2c00d5cd32ec",
+      "stages": {
+        "strict": {
+          "stdout": "",
+          "stderr": "",
+          "rc": 0
+        },
+        "emit": {
+          "stdout": "",
+          "stderr": "",
+          "rc": 0
+        },
+        "check": {
+          "stdout": "check ok: instructions=14635 compile_tokens=29665 verdict_cache=miss\n",
+          "stderr": "fn-size-guard: warning: function 'f_sagrep_main' has 3042 instructions (limit 3000; effective thresholds info=2000/warn=3000/error=10000); split the function into smaller units, or replace mechanical repetition with a loop or a shared helper\n",
+          "rc": 0
+        },
+        "build": {
+          "stdout": "",
+          "stderr": "fn-size-guard: warning: function 'f_sagrep_main' has 3042 instructions (limit 3000; effective thresholds info=2000/warn=3000/error=10000); split the function into smaller units, or replace mechanical repetition with a loop or a shared helper\n",
+          "rc": 0
+        }
+      },
+      "base": {
+        "cases": [
+          "barrier",
+          "case_fold",
+          "count",
+          "dash_path",
+          "empty_file",
+          "empty_pattern",
+          "leading_dash",
+          "list",
+          "list_count",
+          "literal",
+          "no_match",
+          "plain",
+          "stdin"
+        ],
+        "failures": [
+          "list_count"
+        ],
+        "receipt_sha256": "904604aa1116f6957e1ad271bc3375653fdfe526df7cf5c3f3b58cf50d393e53",
+        "rc": 1
+      },
+      "argv": {
+        "cases": [
+          "barrier_filename",
+          "count_list",
+          "count_then_list",
+          "dash_filename",
+          "dash_literal",
+          "dash_mixed",
+          "empty_after_barrier",
+          "list_miss",
+          "list_stdin",
+          "list_then_count",
+          "miss_after_barrier",
+          "missing_pattern",
+          "unknown_option"
+        ],
+        "failures": [
+          "count_list",
+          "list_then_count",
+          "count_then_list",
+          "list_miss",
+          "list_stdin"
+        ],
+        "receipt_sha256": "bf66bef7b8f8b9f7a1e99c0471d6c62b60759db4a5518e5ffc17e80a1fcc1f38",
+        "rc": 1
+      },
+      "mini": {
+        "cases": [
+          "count",
+          "empty_file",
+          "files",
+          "high",
+          "insensitive",
+          "list",
+          "literal",
+          "low",
+          "no_match",
+          "option_barrier",
+          "recursive",
+          "small",
+          "stdin"
+        ],
+        "failures": [],
+        "receipt_sha256": "898c369e7f07673c2e37f8fedb918ab47513997e15fca48bcda028ef482eea4e",
+        "rc": 0
+      }
+    },
+    "after": {
+      "demo_sha256": "f7b1f919757fbaaad060d392b9fd975b6053e2b6865fff104bbd2ef4e76d5ce3",
+      "binary_sha256": "6db190490110cc841f52809bed9aeefa1271ee0e2eac2b8dfa270ce0e9df1563",
+      "sa_text_sha256": "6bc440457e0960d393cc91ce2ba4ac6339b5b1e5890366ba028076af36a69735",
+      "stages": {
+        "strict": {
+          "stdout": "",
+          "stderr": "",
+          "rc": 0
+        },
+        "emit": {
+          "stdout": "",
+          "stderr": "",
+          "rc": 0
+        },
+        "check": {
+          "stdout": "check ok: instructions=14701 compile_tokens=29797 verdict_cache=miss\n",
+          "stderr": "fn-size-guard: warning: function 'f_sagrep_main' has 3068 instructions (limit 3000; effective thresholds info=2000/warn=3000/error=10000); split the function into smaller units, or replace mechanical repetition with a loop or a shared helper\n",
+          "rc": 0
+        },
+        "build": {
+          "stdout": "",
+          "stderr": "fn-size-guard: warning: function 'f_sagrep_main' has 3068 instructions (limit 3000; effective thresholds info=2000/warn=3000/error=10000); split the function into smaller units, or replace mechanical repetition with a loop or a shared helper\n",
+          "rc": 0
+        }
+      },
+      "base": {
+        "cases": [
+          "barrier",
+          "case_fold",
+          "count",
+          "dash_path",
+          "empty_file",
+          "empty_pattern",
+          "leading_dash",
+          "list",
+          "list_count",
+          "literal",
+          "no_match",
+          "plain",
+          "stdin"
+        ],
+        "failures": [],
+        "receipt_sha256": "3b0e5120f433f432c8ef8f4c49c2d5d89d82c07f52435cb2f099315a64a234af",
+        "rc": 0
+      },
+      "argv": {
+        "cases": [
+          "barrier_filename",
+          "count_list",
+          "count_then_list",
+          "dash_filename",
+          "dash_literal",
+          "dash_mixed",
+          "empty_after_barrier",
+          "list_miss",
+          "list_stdin",
+          "list_then_count",
+          "miss_after_barrier",
+          "missing_pattern",
+          "unknown_option"
+        ],
+        "failures": [],
+        "receipt_sha256": "e2f8d683b4411ebf1e968aaf3c295f98018e302f0b27f6a226a2fccb1f9c0e65",
+        "rc": 0
+      },
+      "mini": {
+        "cases": [
+          "count",
+          "empty_file",
+          "files",
+          "high",
+          "insensitive",
+          "list",
+          "literal",
+          "low",
+          "no_match",
+          "option_barrier",
+          "recursive",
+          "small",
+          "stdin"
+        ],
+        "failures": [],
+        "receipt_sha256": "fcaea524eac3aefec8422a9ee63085ac4d572eaa77005bbf300218734465095e",
+        "rc": 0
+      }
+    }
+  }
+}

@@ -29,7 +29,8 @@ let filesOut = "";
 function flags(): number {
   let f = 0;
   if (optN) f += 1;
-  if (optC) f += 2;
+  // Filename-only mode takes precedence over counting, in either option order.
+  if (optC && !optL) f += 2;
   if (optI) f += 4;
   if (optL) f += 8;
   return f;
@@ -108,7 +109,7 @@ function main(): void {
     hostExit(2);
   }
   if (paths.length === 0) {
-    const r = hostGrepStdin(pattern, "", flags());
+    const r = hostGrepStdin(pattern, optL ? "(standard input)" : "", flags());
     hostExit(r > 0 ? 0 : 1);
   }
   const multi = paths.length > 1 || optR;
