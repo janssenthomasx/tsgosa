@@ -24,7 +24,6 @@ let havePattern = false;
 let paths: string[] = [];
 let anyMatch = false;
 let anyError = false;
-let filesOut = "";
 
 function flags(): number {
   let f = 0;
@@ -49,9 +48,14 @@ function grepFile(path: string, prefix: string): void {
 function walk(path: string, display: string): void {
   const r = hostWalk(path, display, pattern, flags(), optFiles ? 1 : 0);
   if (r < 0) {
-    if (r < -100000000) { anyError = true; if (r + 1000000000 > 0) anyMatch = true; }
-    else anyError = true;
-  } else if (r > 0 && !optFiles) {
+    anyError = true;
+    if (optFiles) {
+      if (r === -3) hostEprint("sagrep: " + path + ": No such file or directory\n");
+      else hostEprint("sagrep: " + path + ": cannot list path\n");
+    } else if (r < -100000000 && r + 1000000000 > 0) {
+      anyMatch = true;
+    }
+  } else if (r > 0) {
     anyMatch = true;
   }
 }
@@ -94,11 +98,12 @@ function main(): void {
     if (paths.length === 0) paths.push(".");
     for (let k = 0; k < paths.length; k++) {
       const p = paths[k];
-      if (hostIsDir(p)) walk(p, p);
-      else filesOut += p + "\n";
+      // Listing classifies each explicit operand before emitting anything for it.
+      walk(p, p);
     }
-    if (filesOut.length > 0) console.log(filesOut.slice(0, filesOut.length - 1));
-    hostExit(0);
+    if (anyError) hostExit(2);
+    if (anyMatch) hostExit(0);
+    hostExit(1);
   }
   if (havePattern && pattern === "") {
     hostEprint("sagrep: empty pattern\n");

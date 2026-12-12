@@ -21570,27 +21570,68 @@ L_AVDONE:
 
 @__ts_host_is_dir(path: ptr) -> i64:
 L_ENTRY:
+    kind = call @__ts_host_path_kind(path)
+    !path
+    isd = eq kind, 2
+    !kind
+    answer = zext isd as i64
+    !isd
+    return answer
+
+@__ts_host_path_kind(path: ptr) -> i64:
+L_ENTRY:
     plen = load path+0 as u64
     body = ptr_add path, 8
     hslot = stack_alloc 8
     st = call @sa_std_fs_metadata(&body, plen, &hslot)
     !body
     !plen
+    !path
     ok = eq st, 0
+    br ok -> L_META, L_ERROR
+L_ERROR:
+    !ok
+    missing = eq st, 3
     !st
-    br ok -> L_META, L_NO
+    br missing -> L_MISSING, L_FAILED
+L_MISSING:
+    !missing
+    return -3
+L_FAILED:
+    !missing
+    return -1
 L_META:
     !ok
+    !st
     meta = load hslot+0 as u64
     isd = call @sa_fs_metadata_is_directory(meta)
-    r = zext isd as i64
+    isf = call @sa_fs_metadata_is_file(meta)
+    closed = call @sa_std_fs_metadata_free(meta)
+    !meta
+    released = eq closed, 0
+    !closed
+    br released -> L_CLASSIFY, L_RELEASE_ERR
+L_RELEASE_ERR:
+    !released
     !isd
-    !path
-    return r
-L_NO:
-    !ok
-    !path
-    return 0
+    !isf
+    return -1
+L_CLASSIFY:
+    !released
+    br isd -> L_DIRECTORY, L_OTHER
+L_DIRECTORY:
+    !isd
+    !isf
+    return 2
+L_OTHER:
+    !isd
+    br isf -> L_FILE, L_UNSUPPORTED
+L_FILE:
+    !isf
+    return 1
+L_UNSUPPORTED:
+    !isf
+    return -1
 
 @__ts_host_list_dir(path: ptr) -> ptr:
 L_ENTRY:
@@ -23001,7 +23042,79 @@ L_JGO:
     !blen
     return s
 
+@__ts_host_print_path(display: ptr) -> i64:
+L_ENTRY:
+    dlen = load display+0 as u64
+    dbody = ptr_add display, 8
+    w = call @write(1, &dbody, dlen)
+    !dbody
+    !display
+    expected = bitcast dlen as i64
+    !dlen
+    full = eq w, expected
+    !expected
+    !w
+    br full -> L_LINE, L_SHORT
+L_SHORT:
+    !full
+    return -1
+L_LINE:
+    !full
+    w2 = call @write(1, &TSC_NL, 1)
+    newline = eq w2, 1
+    !w2
+    br newline -> L_OK, L_ERR
+L_OK:
+    !newline
+    return 1
+L_ERR:
+    !newline
+    return -1
+
 @__ts_host_walk(path: ptr, display: ptr, pat: ptr, flags: i64, mode: i64) -> i64:
+L_ENTRY:
+    listing = eq mode, 1
+    br listing -> L_CLASSIFY, L_DESCEND
+L_CLASSIFY:
+    !listing
+    kind = call @__ts_host_path_kind(path)
+    isdir = eq kind, 2
+    br isdir -> L_DIRECTORY, L_NOTDIR
+L_DIRECTORY:
+    !kind
+    !isdir
+    jmp L_TREE
+L_NOTDIR:
+    !isdir
+    !path
+    !pat
+    !flags
+    !mode
+    isfile = eq kind, 1
+    br isfile -> L_FILE, L_ERR
+L_ERR:
+    !isfile
+    !display
+    return kind
+L_FILE:
+    !isfile
+    !kind
+    printed = call @__ts_host_print_path(display)
+    !display
+    return printed
+L_DESCEND:
+    !listing
+    jmp L_TREE
+L_TREE:
+    count = call @__ts_host_walk_dir(path, display, pat, flags, mode)
+    !path
+    !display
+    !pat
+    !flags
+    !mode
+    return count
+
+@__ts_host_walk_dir(path: ptr, display: ptr, pat: ptr, flags: i64, mode: i64) -> i64:
 L_ENTRY:
     plen = load path+0 as u64
     body = ptr_add path, 8
@@ -23024,6 +23137,8 @@ L_WLIST:
     !ok
     entries = load hslot+0 as u64
     n = call @sa_fs_dir_entries_len(entries)
+    error_slot = stack_alloc 8
+    store error_slot+0, 0 as i64
     total_slot = stack_alloc 8
     store total_slot+0, 0 as i64
     i_slot = stack_alloc 8
@@ -23037,7 +23152,15 @@ L_WBODY:
     !more
     eslot = stack_alloc 8
     st2 = call @sa_std_fs_dir_entries_get(entries, i, &eslot)
+    got = eq st2, 0
     !st2
+    br got -> L_WENTRY, L_WGETERR
+L_WGETERR:
+    !got
+    sub = sub 0, 1
+    jmp L_WADD
+L_WENTRY:
+    !got
     entry = load eslot+0 as u64
     kind = call @sa_fs_dir_entry_kind(entry)
     np = call @sa_fs_dir_entry_name_ptr(entry)
@@ -23046,12 +23169,25 @@ L_WBODY:
     childdisp = call @__ts_host_join(display, np, nl)
     !np
     !nl
+    st3 = call @sa_fs_dir_entry_free(^entry)
+    freed = eq st3, 0
+    !st3
+    br freed -> L_WKIND, L_WFREEERR
+L_WFREEERR:
+    !freed
+    !kind
+    !child
+    !childdisp
+    sub = sub 0, 1
+    jmp L_WADD
+L_WKIND:
+    !freed
     isdir = eq kind, 2
     br isdir -> L_WDIR, L_WFILECHK
 L_WDIR:
     !isdir
     !kind
-    sub = call @__ts_host_walk(child, childdisp, pat, flags, mode)
+    sub = call @__ts_host_walk_dir(child, childdisp, pat, flags, mode)
     !child
     !childdisp
     jmp L_WADD
@@ -23072,17 +23208,9 @@ L_WFILE:
     br isfiles -> L_WPRINT, L_WGREP
 L_WPRINT:
     !isfiles
-    dlen = load childdisp+0 as u64
-    dbody = ptr_add childdisp, 8
-    w = call @write(1, &dbody, dlen)
-    !w
-    !dbody
-    !dlen
-    w2 = call @write(1, &TSC_NL, 1)
-    !w2
+    sub = call @__ts_host_print_path(childdisp)
     !child
     !childdisp
-    sub = add 1, 0
     jmp L_WADD
 L_WGREP:
     !isfiles
@@ -23107,6 +23235,7 @@ L_WADD:
     subneg = slt sub, 0
     br subneg -> L_WADDERR, L_WADDPOS
 L_WADDERR:
+    store error_slot+0, 1 as i64
     !subneg
     ntotal = sub total, 1000000000
     store total_slot+0, ntotal as i64
@@ -23132,12 +23261,30 @@ L_WDONE:
     !more
     !i
     !n
-    !entries
+    done = call @sa_fs_dir_entries_free(^entries)
     !path
     !display
     !pat
     !flags
+    has_error = load error_slot+0 as i64
+    listing = eq mode, 1
     !mode
+    listing_bit = zext listing as i64
+    !listing
+    failed = and listing_bit, has_error
+    !listing_bit
+    !has_error
+    status = sext done as i64
+    !done
+    bad = or failed, status
+    !failed
+    !status
+    br bad -> L_WCLOSEERR, L_WRETURN
+L_WCLOSEERR:
+    !bad
+    return -1
+L_WRETURN:
+    !bad
     r = load total_slot+0 as i64
     return r
 
