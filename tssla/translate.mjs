@@ -24343,6 +24343,95 @@ function fixedLogicalRecordInit(c, st, d, info, v) {
     && keys.every((key, i) => key === present[i].name && key === v.ty.fields[i].name
       && scalarKind(fieldInner(present[i])) === scalarKind(fieldInner(v.ty.fields[i])));
 }
+// Give only the supplied data fields their existing optional scalar
+// layout before the literal is built. A partial literal otherwise tries
+// to store a raw null/undefined AST value as a field register. Keep this
+// on a const with direct value reads: an optional value slot cannot
+// distinguish an own undefined property from an omitted one.
+function localNullishRecordHint(c, st, d, info) {
+  const owner = c.scalarAssignmentEntry, annotation = d.id.typeAnnotation?.typeAnnotation;
+  const ty = info.ty, init = d.init, name = d.id.name;
+  if (!owner?.id || owner.async || owner.generator || owner.typeParameters?.params.length
+      || !c.fc.program.body.includes(owner) || !owner.body.body.includes(st)
+      || G.files.size !== 1 || c.captures.size || info.cell || name === 'undefined'
+      || st.kind !== 'const' || st.declarations.length !== 1
+      || annotation?.type !== 'TSTypeLiteral' || !plainParameterRecord(ty)
+      || init?.type !== 'ObjectExpression' || init.properties.length >= ty.fields.length) return null;
+  const keyOf = n => isId(n) ? n.name : n?.type === 'Literal' && typeof n.value === 'string' ? n.value : null;
+  const scalarKinds = ['num', 'bool', 'str'];
+  const declared = new Map();
+  for (const member of annotation.members) {
+    const key = keyOf(member.key);
+    if (member.type !== 'TSPropertySignature' || member.computed || !key
+        || Object.hasOwn(Object.prototype, key) || declared.has(key)) return null;
+    const field = ty.fields[findField(ty.fields, key)];
+    if (!field || !scalarKinds.includes(fieldInner(field).k)) return null;
+    declared.set(key, { field, optional: !!member.optional });
+  }
+  if (declared.size !== ty.fields.length) return null;
+
+  const supplied = new Set();
+  let nullish = false, explicitUndefined = false;
+  for (const property of init.properties) {
+    const key = keyOf(property.key), ent = declared.get(key);
+    if (property.type !== 'Property' || property.computed || property.shorthand || property.method
+        || property.kind !== 'init' || !ent || supplied.has(key)) return null;
+    const value = forInReceiver(property.value);
+    const undef = isId(value, 'undefined');
+    if (undef || (value?.type === 'Literal' && value.value === null)) {
+      if (!fieldIsOpt(ent.field)) return null;
+      nullish = true;
+      explicitUndefined ||= undef;
+    } else if (!localArrayLiteralElement(value, fieldInner(ent.field).k)) return null;
+    supplied.add(key);
+  }
+  if (!nullish || [...declared].some(([key, ent]) => !supplied.has(key) && !ent.optional)) return null;
+  c.localNullishRecordClosedFile ??= ![...walk(c.fc.program)].some(n =>
+    ['ImportDeclaration', 'ImportExpression', 'ExportAllDeclaration', 'TSImportEqualsDeclaration',
+      'TSModuleDeclaration', 'TSDeclareFunction', 'WithStatement'].includes(n.type)
+    || isId(n, 'Symbol') || (n.type === 'MemberExpression' && memberName(n) === 'prototype'));
+  if (!c.localNullishRecordClosedFile) return null;
+  if (explicitUndefined) {
+    if (c.lookup('undefined') || rtVarOf(c.fc, 'undefined', false) || findFunction(c.fc, 'undefined')
+        || findClass(c.fc, 'undefined') || findEnum(c.fc, 'undefined')) return null;
+    const bound = new Set();
+    for (const p of owner.params) collectParamNames(p, bound);
+    for (const n of walk(owner.body)) {
+      if (n.type === 'VariableDeclarator') collectPatternNames(n.id, bound);
+      if (n.type === 'CatchClause' && n.param) collectPatternNames(n.param, bound);
+      if (['FunctionDeclaration', 'ClassDeclaration'].includes(n.type) && isId(n.id)) bound.add(n.id.name);
+    }
+    if (bound.has('undefined')) return null;
+  }
+
+  const read = (member, outer) => {
+    switch (outer?.type) {
+      case 'LogicalExpression': return outer.operator === '??';
+      case 'BinaryExpression': return outer.operator === '===' || outer.operator === '!==';
+      case 'UnaryExpression': return outer.operator === 'typeof' || outer.operator === '!';
+      case 'CallExpression': return outer.arguments.includes(member);
+      case 'VariableDeclarator': return outer.init === member && isId(outer.id);
+      default: return false;
+    }
+  };
+  let reads = 0;
+  const scan = (n, p, gp, nested) => {
+    if (!n || typeof n !== 'object') return true;
+    if (Array.isArray(n)) return n.every(x => scan(x, p, gp, nested));
+    if (isId(n, name) && n !== d.id) {
+      if (nested || p?.type !== 'MemberExpression' || p.object !== n || p.optional
+          || !declared.has(memberName(p)) || !read(p, gp)) return false;
+      reads++;
+      return true;
+    }
+    nested ||= ['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression', 'ObjectMethod',
+      'ClassDeclaration', 'ClassExpression'].includes(n.type);
+    return Object.keys(n).every(key => ['typeAnnotation', 'returnType', 'typeParameters', 'superTypeParameters'].includes(key)
+      || scan(n[key], n, p, nested));
+  };
+  if (!scan(owner.body, null, null, false) || !reads) return null;
+  return objT(ty.fields.filter(f => supplied.has(f.name)));
+}
 export function genVarDecl(c, st) {
   for (const d of st.declarations) {
     if (d.id.type === 'ArrayPattern' || d.id.type === 'ObjectPattern') {
@@ -24387,7 +24476,9 @@ export function genVarDecl(c, st) {
       }
       if (!v) {
         if ((ty.k === 'tup' || ty.k === 'arr') && d.init.type === 'ArrayExpression') v = genArrayLiteral(c, d.init, ty);
-        else if (d.init.type === 'ObjectExpression' && ty.k === 'obj') v = genObjectLiteral(c, d.init, ty);
+        else if (d.init.type === 'ObjectExpression' && ty.k === 'obj') {
+          v = genObjectLiteral(c, d.init, localNullishRecordHint(c, st, d, info) || ty);
+        }
         else if ((d.init.type === 'ArrowFunctionExpression' || d.init.type === 'FunctionExpression') && ty.k === 'fn') v = genFnValueInternal(c, d.init, ty, null);
         else v = genExpr(c, d.init);
       }
