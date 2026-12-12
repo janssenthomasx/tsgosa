@@ -20436,6 +20436,14 @@ export function objectCall(c, mn, e) {
   }
   if (mn === 'hasOwn') {
     const v = genExpr(c, e.arguments[0]);
+    const local = isId(e.arguments[0]) ? c.lookup(e.arguments[0].name) : null;
+    if (v.ty.k === 'obj' && local?.ownUndefinedCalls?.has(e) && v.ty === local.ty && !local.narrowOrig) {
+      // A verified literal wrote this exact own key. The local optional
+      // field still holds undefined; its value marker is not presence.
+      // Keep the receiver load; a literal string key has no runtime effects.
+      c.dropV(v);
+      return { reg: c.constI64(1), ty: BOOL };
+    }
     let fields = null, baseOff = 0;
     if (v.ty.k === 'obj') fields = v.ty.fields;
     else if (v.ty.k === 'cls') { const ci = findClass(c.fc, v.ty.name); fields = classLayout(ci).fields; baseOff = 8; }
@@ -24432,6 +24440,124 @@ function localNullishRecordHint(c, st, d, info) {
   if (!scan(owner.body, null, null, false) || !reads) return null;
   return objT(ty.fields.filter(f => supplied.has(f.name)));
 }
+function directOwnRecordBuiltin(e, object, method) {
+  const m = e.callee;
+  return !e.optional && !e.typeArguments && !e.typeParameters && m?.type === 'MemberExpression'
+    && !m.computed && !m.optional && isId(m.object, object) && isId(m.property, method);
+}
+function staticOwnRecordKey(e) {
+  const key = e.arguments[1];
+  return directOwnRecordBuiltin(e, 'Object', 'hasOwn') && e.arguments.length === 2
+    && isId(e.arguments[0]) && key?.type === 'Literal' && typeof key.value === 'string' ? key.value : null;
+}
+
+// A closed ordinary named function: the only runtime entry outside it is
+// its direct no-arg call. Inside it, reject binding/shadowing the builtins,
+// property writes, opaque calls and nonlocal code before retaining facts.
+function closedOwnRecordRegion(c, owner) {
+  const name = owner.id.name;
+  if (G.files.size !== 1 || owner.async || owner.generator || owner.declare || owner.params.length
+      || owner.typeParameters || c.captures.size || c.retTy.k !== 'void'
+      || ['Object', 'console', 'undefined'].includes(name)) return null;
+  let declared = false, called = false;
+  for (const st of c.fc.program.body) {
+    if (st === owner) { declared = true; continue; }
+    if (['EmptyStatement', 'TSTypeAliasDeclaration', 'TSInterfaceDeclaration'].includes(st.type)
+        || (st.type === 'ExportNamedDeclaration' && !st.declaration && !st.source && !st.specifiers.length)
+        || (st.type === 'ExpressionStatement' && st.directive === 'use strict')) continue;
+    const e = st.expression;
+    if (st.type !== 'ExpressionStatement' || e?.type !== 'CallExpression' || e.optional || e.typeArguments
+        || e.typeParameters || !isId(e.callee, name) || e.arguments.length) return null;
+    called = true;
+  }
+  if (!declared || !called) return null;
+  const transparent = new Set(['BlockStatement', 'ExpressionStatement', 'EmptyStatement', 'IfStatement',
+    'ReturnStatement', 'VariableDeclaration', 'VariableDeclarator', 'ObjectExpression', 'Property', 'Identifier',
+    'Literal', 'ParenthesizedExpression', 'MemberExpression', 'CallExpression', 'LogicalExpression',
+    'BinaryExpression', 'UnaryExpression', 'ConditionalExpression']);
+  const nodes = [...walk(owner.body)], builtins = new Set(), queries = new Map();
+  const bound = new Set(['undefined', 'NaN', 'Infinity']), namesOnly = new Set();
+  for (const n of nodes) {
+    if (!transparent.has(n.type)
+        || (n.type === 'VariableDeclaration' && (n.declare || !['const', 'let'].includes(n.kind)))
+        || (n.type === 'Literal' && n.value !== null && !['number', 'boolean', 'string'].includes(typeof n.value))
+        || (n.type === 'UnaryExpression' && n.operator === 'delete')) return null;
+    if (n.type === 'VariableDeclarator') {
+      if (!isId(n.id) || ['Object', 'console', 'undefined'].includes(n.id.name)) return null;
+      bound.add(n.id.name);
+    } else if (n.type === 'Property') {
+      if (n.computed || n.shorthand || n.method || n.kind !== 'init' || isId(n.key, '__proto__')
+          || n.key.value === '__proto__') return null;
+      namesOnly.add(n.key);
+    } else if (n.type === 'MemberExpression') {
+      const key = memberName(n);
+      if (n.optional || key === null || ['prototype', 'constructor', '__proto__'].includes(key)) return null;
+      if (!n.computed) namesOnly.add(n.property);
+    } else if (n.type === 'CallExpression') {
+      const key = staticOwnRecordKey(n);
+      if (key !== null) queries.set(n, key);
+      else if (!directOwnRecordBuiltin(n, 'console', 'log')) return null;
+      builtins.add(n.callee.object);
+    }
+  }
+  if (nodes.some(n => isId(n) && !bound.has(n.name) && !builtins.has(n) && !namesOnly.has(n))) return null;
+  return { nodes, queries, namesOnly };
+}
+
+// The value ABI intentionally shares the undefined marker with omission.
+// Derive only the known own-undefined calls from an ordinary complete data
+// literal's write set. Do not infer ownership from its declared field layout.
+function localOwnUndefinedCalls(c, st, d, info) {
+  const owner = c.scalarAssignmentEntry, ty = info.ty, init = d.init;
+  const annotation = d.id.typeAnnotation?.typeAnnotation;
+  if (init?.type !== 'ObjectExpression' || annotation?.type !== 'TSTypeLiteral' || !plainParameterRecord(ty)
+      || !owner?.id || owner.body?.type !== 'BlockStatement' || !owner.body.body.includes(st) || info.cell
+      || st.kind !== 'const' || st.declarations.length !== 1
+      || init.properties.length !== ty.fields.length || annotation.members.length !== ty.fields.length) return null;
+  const keyOf = n => isId(n) ? n.name : n?.type === 'Literal' && typeof n.value === 'string' ? n.value : null;
+  const declared = new Map();
+  for (const member of annotation.members) {
+    const key = keyOf(member.key), f = ty.fields[findField(ty.fields, key)];
+    if (!f || member.type !== 'TSPropertySignature' || member.computed || !key
+        || Object.hasOwn(Object.prototype, key) || declared.has(key)
+        || !['num', 'bool', 'str'].includes(fieldInner(f).k)) return null;
+    declared.set(key, f);
+  }
+  const written = new Set(), undefinedKeys = new Set();
+  for (const p of init.properties) {
+    const key = keyOf(p.key), field = declared.get(key);
+    if (!field || p.type !== 'Property' || p.computed || p.shorthand || p.method
+        || p.kind !== 'init' || written.has(key)) return null;
+    const value = forInReceiver(p.value);
+    const undef = isId(value, 'undefined');
+    if (undef || (value?.type === 'Literal' && value.value === null)) {
+      if (!fieldIsOpt(field)) return null;
+      if (undef) undefinedKeys.add(key);
+    } else if (!localArrayLiteralElement(value, fieldInner(field).k)) return null;
+    written.add(key);
+  }
+  if (!undefinedKeys.size) return null;
+  if (c.localOwnRecordRegion === undefined) c.localOwnRecordRegion = closedOwnRecordRegion(c, owner);
+  const region = c.localOwnRecordRegion;
+  if (!region) return null;
+
+  const used = new Set([d.id]), selected = new Set();
+  for (const [call, key] of region.queries) {
+    if (!isId(call.arguments[0], d.id.name)) continue;
+    if (call.start < d.end) return null;
+    used.add(call.arguments[0]);
+    if (undefinedKeys.has(key)) selected.add(call);
+  }
+  if (!selected.size) return null;
+  for (const n of region.nodes) {
+    if (n.type === 'MemberExpression' && isId(n.object, d.id.name) && declared.has(memberName(n))) {
+      if (n.start < d.end) return null;
+      used.add(n.object); // a static scalar field read, not an object alias
+    }
+  }
+  if (region.nodes.some(n => isId(n, d.id.name) && !used.has(n) && !region.namesOnly.has(n))) return null;
+  return selected;
+}
 export function genVarDecl(c, st) {
   for (const d of st.declarations) {
     if (d.id.type === 'ArrayPattern' || d.id.type === 'ObjectPattern') {
@@ -24494,6 +24620,8 @@ export function genVarDecl(c, st) {
         info.fixedLogicalRecord = true;
       }
       c.storeVar(info, v, st.kind === 'const');
+      const ownUndefinedCalls = localOwnUndefinedCalls(c, st, d, info);
+      if (ownUndefinedCalls) info.ownUndefinedCalls = ownUndefinedCalls;
       // (hashmap E9) alias origin: a local initialized from an array
       // element/field read aliases that storage (see resolvePushTarget).
       if (d.init && d.init.type === 'MemberExpression' && ty.k === 'arr' && c.fnKind !== 'closure' && isPureLvalue(d.init)) info.aliasOrigin = d.init;
