@@ -23248,10 +23248,17 @@ function checkedCaughtNumericBinary(c, expression, initializedName = null) {
   };
   const plan = binaryPlan(e);
   if (plan) return emit(plan);
-  // An outer Number addition may have one proved binary on its right.
-  // Finish proving both sides before emitting anything; do not recurse
-  // through arbitrary operand trees.
-  if (e.operator !== '+' || !plain(e.left, 'num')) return null;
+  // An outer Number addition may have one proved binary and one pure
+  // Number operand. Do not recurse through arbitrary operand trees.
+  if (e.operator !== '+') return null;
+  const innerLeft = plain(e.right, 'num') && binaryPlan(forInReceiver(e.left));
+  if (innerLeft) {
+    // No outer operand is live during the inner checkpoints. Read the
+    // outer right only on the normal path, after any inner local writes.
+    const l = emit(innerLeft);
+    return binaryOp(c, '+', l, number(e.right));
+  }
+  if (!plain(e.left, 'num')) return null;
   const inner = binaryPlan(forInReceiver(e.right));
   if (!inner) return null;
   // Take the left snapshot first, as in ordinary addition. Keep only
